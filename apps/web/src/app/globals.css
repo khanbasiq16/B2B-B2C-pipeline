@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  * {
+    @apply border-line;
+  }
+
+  html,
+  body {
+    @apply bg-canvas text-ink;
+    margin: 0;
+    /* `clip` — not `hidden`. `overflow-x: hidden` promotes overflow-y to
+       `auto`, which turns the page into a scroll container and silently
+       breaks `position: sticky` on the sidebar and top bar. */
+    overflow-x: clip;
+  }
+
+  body {
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+      sans-serif;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgba(91, 124, 250, 0.32);
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-accent/60 ring-offset-1 ring-offset-canvas;
+  }
+}
+
+@layer components {
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: theme("colors.line-strong") transparent;
+  }
+
+  .scroll-thin::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scroll-thin::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-line-strong;
+  }
+
+  .scroll-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  .phone-field {
+    --PhoneInputCountryFlag-height: 14px;
+    --PhoneInputCountryFlag-borderColor: theme("colors.line-strong");
+    --PhoneInputCountrySelectArrow-color: theme("colors.ink-muted");
+    --PhoneInputCountrySelectArrow-opacity: 0.85;
+  }
+
+  .phone-field .PhoneInputCountry {
+    @apply mr-1.5 gap-1.5;
+  }
+
+  .phone-field .PhoneInputCountrySelect {
+    @apply cursor-pointer bg-surface-raised text-ink;
+  }
+
+  .phone-field .PhoneInputInput {
+    @apply min-w-0 flex-1 border-0 bg-transparent p-0 text-base text-ink outline-none placeholder:text-ink-subtle;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}

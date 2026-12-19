@@ -1,0 +1,13 @@
+# Keep the build context small and keep host-built artifacts and secrets
+# out of the images. Dependencies are installed inside the image (npm ci).
+**/node_modules
+**/.next
+**/dist
+**/*.tsbuildinfo
+logs
+.git
+
+# Secrets: compose passes .env at runtime via env_file, never bake it in.
+**/.env
+**/.env.*
+!.env.example

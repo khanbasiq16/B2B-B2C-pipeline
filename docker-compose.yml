@@ -1,0 +1,119 @@
+# Reference compose file for deploying this pipeline to persistent
+# infrastructure (a VPS, Docker host, etc). This sandbox already has
+# Postgres + Redis installed natively for the local test run, so this
+# file is NOT used during that test — it's for you to take with the
+# codebase afterwards.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: leadgen
+      POSTGRES_PASSWORD: leadgen
+      POSTGRES_DB: leadgen
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "15432:5432"
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    volumes:
+      - redisdata:/data
+    ports:
+      - "16379:6379"
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://leadgen:leadgen@postgres:5432/leadgen
+      REDIS_URL: redis://redis:6379
+      APP_BASE_URL: http://localhost:4000
+      # Service name, not localhost: inside a container localhost is the
+      # container itself. Used as the default base URL for a new Ollama config.
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+    depends_on:
+      - postgres
+      - redis
+      - ollama
+    ports:
+      - "4000:4000"
+    command: ["node", "dist/server.js"]
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://leadgen:leadgen@postgres:5432/leadgen
+      REDIS_URL: redis://redis:6379
+      APP_BASE_URL: http://localhost:4000
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+    depends_on:
+      - postgres
+      - redis
+      - ollama
+    command: ["node", "dist/worker.js"]
+    # WhatsApp sessions live in Postgres (encrypted), not on disk, so no volume is
+    # needed; give the worker time to close sockets cleanly (no logout) on stop.
+    stop_grace_period: 30s
+
+  # Local LLM runtime. Runs models on this host, so no per-request API billing
+  # and no data leaving the machine.
+  #
+  # CPU-ONLY (the default): works everywhere, just slower. Nothing to install.
+  #
+  # NVIDIA GPU: requires the NVIDIA Container Toolkit on the host, then
+  # uncomment the `deploy:` block below and re-run `docker compose up -d`.
+  # Startup must never depend on a GPU being present, which is why the block
+  # is opt-in rather than default.
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      # Named volume: pulled models survive `docker compose down`.
+      - ollama_data:/root/.ollama
+    ports:
+      # Bound to loopback only — the API reaches Ollama over the internal
+      # Docker network, so this is for host-side debugging, not public access.
+      - "127.0.0.1:11434:11434"
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # NEXT_PUBLIC_* is inlined at build time — set this to the URL the
+        # BROWSER will use to reach the API (not the internal service name).
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:4000}
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      - api
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:
+  redisdata:
+  ollama_data:

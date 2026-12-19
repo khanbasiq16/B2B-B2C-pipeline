@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.next/
+.env
+.env.local
+*.log
+.DS_Store
+prisma/dev.db
+
+# WhatsApp: sessions are stored encrypted in Postgres; never commit local session files
+auth_info*/
+baileys_auth*/
+*.wa-session
+wa-sessions/

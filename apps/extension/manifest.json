@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Lead Discovery – Search Capture",
+  "version": "1.1.0",
+  "description": "Sends the Google results page you are viewing to your Lead Gen dashboard. Organic results and Sponsored ads are kept separate.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Capture this search"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Open the capture popup"
+    }
+  }
+}
