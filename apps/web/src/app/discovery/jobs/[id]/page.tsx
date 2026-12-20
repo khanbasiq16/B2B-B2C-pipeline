@@ -6,7 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 import { DashboardShell } from "@/components/layout/DashboardShell";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/Badge";
-import { buttonClass } from "@/components/ui/Button";
+import { Button, buttonClass } from "@/components/ui/Button";
 import { Card, CardBody, CardHeader, CardTitle } from "@/components/ui/Card";
 import { ErrorState } from "@/components/ui/EmptyState";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -23,9 +23,44 @@ interface JobDetail {
   job: DiscoveryJob;
   stats: DiscoveryJobStats;
   sources: { id: string; sourceId: string; status: string; recordsFound: number; error: string | null; startedAt: string | null; completedAt: string | null }[];
-  results: { id: string; sourceId: string; businessLeadId: string | null; companyName: string | null; domain: string | null; crawlStatus: string | null; crawlError: string | null; outcome: string; skipReason: string | null; relevance: number | null; relevanceReasons: string[] | null; createdAt: string }[];
-  plan?: { queries: string[] };
+  results: {
+    id: string;
+    sourceId: string;
+    businessLeadId: string | null;
+    companyName: string | null;
+    domain: string | null;
+    crawlStatus: string | null;
+    crawlError: string | null;
+    outcome: string;
+    skipReason: string | null;
+    relevance: number | null;
+    relevanceReasons: string[] | null;
+    leadStatus: LeadStatus | null;
+    businessCategory: string | null;
+    businessLabel: string | null;
+    industry: string | null;
+    businessTypeConfidence: number | null;
+    countryStatus: string | null;
+    countryConfidence: number | null;
+    contactQuality: number | null;
+    decision: string | null;
+    countrySummary: string | null;
+    foundVia: string | null;
+    createdAt: string;
+  }[];
+  plan?: { queries: string[]; knowledgeQueries?: string[]; industry?: string; lookingFor?: string };
 }
+
+type LeadStatus = "QUALIFIED" | "REJECTED" | "NEEDS_REVIEW" | "PARTIALLY_ENRICHED" | "CONTACT_MISSING" | "CRAWL_FAILED";
+const STATUS_TONE: Record<LeadStatus, "success" | "info" | "warning" | "neutral" | "danger" | "accent"> = {
+  QUALIFIED: "success",
+  PARTIALLY_ENRICHED: "accent",
+  NEEDS_REVIEW: "warning",
+  CONTACT_MISSING: "info",
+  CRAWL_FAILED: "danger",
+  REJECTED: "neutral",
+};
+const COUNTRY_TONE: Record<string, "success" | "info" | "warning" | "neutral" | "danger"> = { CONFIRMED: "success", LIKELY: "info", UNKNOWN: "warning", MISMATCH: "danger" };
 
 const OUTCOME_TONE: Record<string, "success" | "info" | "warning" | "neutral"> = { CREATED: "success", MERGED: "info", FLAGGED: "warning", SKIPPED: "neutral" };
 
@@ -53,6 +88,20 @@ function Content({ id }: { id: string }) {
   const router = useRouter();
   const [data, setData] = useState<JobDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [rechecking, setRechecking] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<LeadStatus | "ALL">("ALL");
+
+  async function recheck() {
+    setRechecking(true);
+    try {
+      await apiFetch(`/api/lead-database/jobs/${id}/requalify`, { method: "POST" });
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Re-check failed");
+    } finally {
+      setRechecking(false);
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -104,6 +153,20 @@ function Content({ id }: { id: string }) {
         <Stat label="Min score" value={job.minLeadScore} />
       </div>
 
+      <div className="mt-3 grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <Stat label="Qualified" value={stats.qualified} />
+        <Stat label="Partially enriched" value={stats.partiallyEnriched} />
+        <Stat label="Needs review" value={stats.needsReview} />
+        <Stat label="Contact missing" value={stats.contactMissing} />
+        <Stat label="Crawl failed" value={stats.crawlFailed} />
+        <Stat label="Rejected" value={stats.rejected} />
+      </div>
+      {data.plan?.lookingFor && (
+        <p className="mt-2 text-sm text-ink-subtle">
+          Industry: <span className="text-ink-muted">{data.plan.industry}</span> · looking for <span className="text-ink-muted">{data.plan.lookingFor}</span>
+        </p>
+      )}
+
       <DiscoveryPipeline job={job} stats={stats} sources={data.sources} queries={data.plan?.queries ?? []} />
 
       <LiveLog jobId={job.id} jobStatus={job.status} />
@@ -145,7 +208,20 @@ function Content({ id }: { id: string }) {
       <Card className="mt-5">
         <CardHeader>
           <CardTitle>Latest results</CardTitle>
-          <span className="text-sm text-ink-subtle">Every record each source returned, including skipped and merged ones.</span>
+          <span className="text-sm text-ink-subtle">Every record each source returned, with the qualification decision and why.</span>
+          <div className="ml-auto flex items-center gap-2">
+            <select aria-label="Filter by status" className="h-8 rounded-md border border-line bg-surface px-2 text-sm text-ink" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as LeadStatus | "ALL")}>
+              <option value="ALL">All statuses</option>
+              {(Object.keys(STATUS_TONE) as LeadStatus[]).map((st) => (
+                <option key={st} value={st}>
+                  {st.replace("_", " ").toLowerCase()}
+                </option>
+              ))}
+            </select>
+            <Button type="button" size="sm" variant="secondary" onClick={recheck} disabled={rechecking || ["RUNNING", "QUEUED"].includes(job.status)} title="Re-classify every lead of this job with the current rules (no crawling)">
+              {rechecking ? "Re-checking…" : "Re-check leads"}
+            </Button>
+          </div>
         </CardHeader>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[720px] text-left text-base">
@@ -153,14 +229,16 @@ function Content({ id }: { id: string }) {
               <tr className="border-b border-line">
                 <th className="px-5 py-2 font-medium">Business</th>
                 <th className="px-3 py-2 font-medium">Source</th>
-                <th className="px-3 py-2 font-medium">Outcome</th>
-                <th className="px-3 py-2 font-medium">Relevance</th>
+                <th className="px-3 py-2 font-medium">Decision</th>
+                <th className="px-3 py-2 font-medium">Business type</th>
+                <th className="px-3 py-2 font-medium">Industry</th>
+                <th className="px-3 py-2 font-medium">Country</th>
                 <th className="px-3 py-2 font-medium">Website crawl</th>
                 <th className="px-5 py-2 font-medium">When</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {data.results.map((r) => (
+              {data.results.filter((r) => statusFilter === "ALL" || r.leadStatus === statusFilter).map((r) => (
                 <tr key={r.id}>
                   <td className="px-5 py-2.5">
                     {r.businessLeadId ? (
@@ -173,19 +251,30 @@ function Content({ id }: { id: string }) {
                     {r.domain && <span className="block text-sm text-ink-subtle">{r.domain}</span>}
                   </td>
                   <td className="px-3 py-2.5 text-sm">{sourceLabel(r.sourceId)}</td>
-                  <td className="px-3 py-2.5">
-                    <Badge tone={OUTCOME_TONE[r.outcome] ?? "neutral"}>{r.outcome}</Badge>
-                    {r.skipReason && <span className="block text-xs text-ink-subtle">{r.skipReason}</span>}
+                  <td className="max-w-[280px] px-3 py-2.5" title={(r.relevanceReasons ?? []).join("\n")}>
+                    {r.leadStatus ? (
+                      <Badge tone={STATUS_TONE[r.leadStatus]}>{r.leadStatus.replace("_", " ")}</Badge>
+                    ) : (
+                      <Badge tone={OUTCOME_TONE[r.outcome] ?? "neutral"}>{r.outcome === "SKIPPED" ? "REJECTED" : r.crawlStatus === "PENDING" ? "PENDING" : r.outcome}</Badge>
+                    )}
+                    <span className="block text-xs text-ink-subtle">{r.decision ?? r.skipReason ?? (r.outcome === "MERGED" ? "already known, merged" : "")}</span>
+                    {r.foundVia && <span className="block text-xs text-ink-subtle">via “{r.foundVia}”</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-sm">
+                    {r.businessLabel ?? <span className="text-ink-subtle">—</span>}
+                    {r.businessTypeConfidence !== null && <span className="block text-xs text-ink-subtle">confidence {r.businessTypeConfidence}</span>}
                   </td>
                   <td className="px-3 py-2.5 text-sm">
                     {r.relevance === null ? (
                       <span className="text-ink-subtle">—</span>
                     ) : (
-                      <span title={(r.relevanceReasons ?? []).join("\n")} className={r.relevance >= (job.minRelevance ?? 0) ? "text-success" : "text-ink-subtle line-through"}>
-                        {r.relevance}
+                      <span className={r.leadStatus === "REJECTED" ? "text-ink-subtle" : "text-ink"}>
+                        {r.industry ?? "—"} <span className="tabular-nums">{r.relevance}</span>
                       </span>
                     )}
-                    {r.relevance !== null && r.relevance < (job.minRelevance ?? 0) && <span className="block text-xs text-ink-subtle">filtered</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-sm" title={r.countrySummary ?? undefined}>
+                    {r.countryStatus ? <Badge tone={COUNTRY_TONE[r.countryStatus] ?? "neutral"}>{r.countryStatus}</Badge> : <span className="text-ink-subtle">—</span>}
                   </td>
                   <td className="px-3 py-2.5 text-sm">
                     {r.crawlStatus ?? "—"}

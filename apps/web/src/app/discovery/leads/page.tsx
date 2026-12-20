@@ -21,7 +21,7 @@ import { formatDate } from "@/lib/format";
 import { useAuthGuard } from "@/lib/useAuthGuard";
 import type { BusinessLeadRow } from "@/types";
 
-const FILTER_KEYS = ["search", "industry", "country", "city", "source", "jobId", "minScore", "quality", "emailStatus", "hasEmail", "hasPhone", "hasWhatsapp", "hasWebsite", "category", "status", "inCampaign", "excludeDuplicates"] as const;
+const FILTER_KEYS = ["search", "industry", "country", "city", "source", "jobId", "minScore", "quality", "emailStatus", "hasEmail", "hasPhone", "hasWhatsapp", "hasWebsite", "category", "businessType", "leadStatus", "status", "inCampaign", "excludeDuplicates"] as const;
 type Filters = Partial<Record<(typeof FILTER_KEYS)[number], string>>;
 const PAGE_SIZE = 50;
 
@@ -168,6 +168,25 @@ function Content() {
             <option value="true">WhatsApp available</option>
             <option value="false">No WhatsApp</option>
           </Select>
+          <Select value={filters.businessType ?? ""} onChange={(e) => setFilter("businessType", e.target.value)}>
+            <option value="">Business type: any</option>
+            <option value="CONTRACTOR">Contractor / service provider</option>
+            <option value="SUPPLIER">Supplier / distributor</option>
+            <option value="MANUFACTURER">Manufacturer / brand</option>
+            <option value="RELATED">Related (association, software…)</option>
+            <option value="UNRELATED">Unrelated</option>
+          </Select>
+          {filters.jobId && (
+            <Select value={filters.leadStatus ?? ""} onChange={(e) => setFilter("leadStatus", e.target.value)}>
+              <option value="">Job status: kept</option>
+              <option value="QUALIFIED">Qualified</option>
+              <option value="PARTIALLY_ENRICHED">Partially enriched</option>
+              <option value="NEEDS_REVIEW">Needs review</option>
+              <option value="CONTACT_MISSING">Contact missing</option>
+              <option value="CRAWL_FAILED">Crawl failed</option>
+              <option value="REJECTED">Rejected</option>
+            </Select>
+          )}
           <Select value={filters.hasWebsite ?? ""} onChange={(e) => setFilter("hasWebsite", e.target.value)}>
             <option value="">Website: any</option>
             <option value="true">Has website</option>
@@ -279,7 +298,7 @@ function Content() {
                     <td className="whitespace-nowrap px-3 py-2.5 text-sm" title={r.whatsappSource ? `Published as a WhatsApp link on ${r.whatsappSource}` : "No WhatsApp link on the business's site"}>
                       {r.whatsapp ? <Badge tone="success">{r.whatsapp}</Badge> : <span className="text-ink-subtle">—</span>}
                     </td>
-                    <td className="max-w-[160px] truncate px-3 py-2.5 text-sm" title={r.aiCategory ? `AI: ${r.aiCategory}` : undefined}>{r.industry ?? r.category ?? r.aiCategory ?? "—"}</td>
+                    <td className="max-w-[180px] truncate px-3 py-2.5 text-sm" title={[r.businessLabel && `Classified: ${r.businessLabel}`, r.aiCategory && `AI: ${r.aiCategory}`].filter(Boolean).join("\n") || undefined}>{r.businessLabel ?? r.industry ?? r.category ?? r.aiCategory ?? "—"}</td>
                     <td className="max-w-[160px] truncate px-3 py-2.5 text-sm">{locationText(r) || "—"}</td>
                     <td className="px-3 py-2.5 text-sm">{r.sources.map(sourceLabel).join(", ") || "—"}</td>
                     <td className="px-3 py-2.5">

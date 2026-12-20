@@ -28,17 +28,19 @@ export function DiscoveryPipeline({ job, stats, sources, queries }: Props) {
   const steps: { label: string; detail: string; state: State }[] = [
     { label: "Generating search queries", detail: `${queries.length} phrasing(s)`, state: "done" },
     { label: "Searching", detail: `${sources.filter((s) => SOURCE_DONE.includes(s.status)).length}/${sources.length} source(s) done`, state: searching ? "active" : "done" },
-    { label: "Search results", detail: `${stats.results ?? 0} result(s), ${stats.skipped ?? 0} rejected (directories, wrong country, no site)`, state: after(searching, (stats.results ?? 0) > 0) },
+    { label: "Search results pre-checked", detail: `${stats.results ?? 0} result(s), ${stats.skipped ?? 0} rejected before crawling (unrelated, directories, no site)`, state: after(searching, (stats.results ?? 0) > 0) },
     { label: "Business websites identified", detail: `${stats.discovered ?? 0} business(es)${stats.viaLinks ? `, ${stats.viaLinks} via links` : ""}`, state: after(searching, (stats.discovered ?? 0) > 0) },
     { label: "Opening & crawling websites", detail: `${stats.crawled ?? 0} crawled, ${stats.failedUrls ?? 0} failed, ${stats.pendingCrawl ?? 0} waiting`, state: after(crawling, opened > 0) },
     { label: "Extracting contacts", detail: `${stats.emails ?? 0} with email, ${stats.phones ?? 0} with phone`, state: after(crawling, opened > 0) },
     { label: "Deduplicating", detail: `${stats.duplicates ?? 0} merged/flagged`, state: after(crawling, opened > 0) },
     {
-      label: "Relevance scoring",
-      detail: relevanceOn ? `${stats.relevant ?? 0} relevant, ${stats.irrelevant ?? 0} filtered (min ${job.minRelevance})` : "off for this job",
-      state: after(crawling, (stats.relevant ?? 0) + (stats.irrelevant ?? 0) > 0),
+      label: "Classifying industry, type & country",
+      detail: relevanceOn
+        ? `${stats.qualified ?? 0} qualified, ${stats.needsReview ?? 0} to review, ${(stats.contactMissing ?? 0) + (stats.crawlFailed ?? 0) + (stats.partiallyEnriched ?? 0)} incomplete, ${stats.rejected ?? 0} rejected`
+        : "filter off for this job (still classified)",
+      state: after(crawling, (stats.qualified ?? 0) + (stats.rejected ?? 0) + (stats.needsReview ?? 0) > 0),
     },
-    { label: "Qualified leads saved", detail: `${stats.validLeads ?? 0} with a usable email`, state: finished ? "done" : (stats.validLeads ?? 0) > 0 ? "active" : "waiting" },
+    { label: "Qualified leads saved", detail: `${stats.qualified ?? 0} qualified, ${stats.validLeads ?? 0} with a usable email`, state: finished ? "done" : (stats.qualified ?? 0) > 0 ? "active" : "waiting" },
   ];
 
   return (

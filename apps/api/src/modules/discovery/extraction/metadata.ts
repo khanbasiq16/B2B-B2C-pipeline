@@ -73,6 +73,21 @@ export function extractStructuredBusinesses($: CheerioAPI): StructuredBusiness[]
   return out;
 }
 
+/** Every JSON-LD @type on the page (Hotel, GovernmentOrganization, RoofingContractor, …), for classification. */
+export function jsonLdTypes($: CheerioAPI): string[] {
+  const nodes: Record<string, unknown>[] = [];
+  $("script[type='application/ld+json']").each((_, el) => {
+    try {
+      collectNodes(JSON.parse($(el).contents().text()), nodes);
+    } catch {
+      // ignore malformed blocks
+    }
+  });
+  const out = new Set<string>();
+  for (const n of nodes) for (const t of asArray(n["@type"] as string | string[])) if (typeof t === "string") out.add(t.replace(/^https?:\/\/schema\.org\//, ""));
+  return [...out];
+}
+
 export function extractMetadata($: CheerioAPI): PageMetadata {
   const meta = (sel: string) => str($(sel).attr("content")) ?? null;
   return {

@@ -26,6 +26,10 @@ export const leadFilterSchema = z.object({
   hasWhatsapp: z.enum(["true", "false"]).optional(),
   /** Exact-ish business category (category, industry or AI classification). */
   category: z.string().trim().max(200).optional(),
+  /** Rule-based business type from qualification. */
+  businessType: z.enum(["CONTRACTOR", "SUPPLIER", "MANUFACTURER", "RELATED", "UNRELATED"]).optional(),
+  /** With jobId: only results with this qualification status. */
+  leadStatus: z.enum(["QUALIFIED", "REJECTED", "NEEDS_REVIEW", "PARTIALLY_ENRICHED", "CONTACT_MISSING", "CRAWL_FAILED"]).optional(),
   status: z.enum(["NEW", "REVIEWED", "REJECTED", "DO_NOT_CONTACT"]).optional(),
   inCampaign: z.enum(["true", "false"]).optional(),
   excludeDuplicates: z.enum(["true", "false"]).optional(),
@@ -70,12 +74,16 @@ export function leadFilterWhere(f: LeadFilter): SQL | undefined {
     c.push(or(ilike(businessLeads.category, q), ilike(businessLeads.industry, q), sql`${businessLeads.aiClassification}->>'category' ilike ${q}`));
   }
   if (f.status) c.push(eq(businessLeads.status, f.status));
+  if (f.businessType) c.push(sql`${businessLeads.classification}->>'category' = ${f.businessType}`);
   if (yes(f.excludeDuplicates)) c.push(isNull(businessLeads.duplicateOfId));
   if (f.source || f.jobId) {
     c.push(
       sql`exists (select 1 from ${discoveryResults} r where r.business_lead_id = ${BL_ID}${f.source ? sql` and r.source_id = ${f.source}` : sql``}${f.jobId ? sql` and r.job_id = ${f.jobId}` : sql``}${
-        f.jobId && !yes(f.includeFiltered)
-          ? sql` and (r.relevance is null or r.relevance >= (select j.min_relevance from discovery_jobs j where j.id = r.job_id))`
+        f.jobId && f.leadStatus ? sql` and r.lead_status = ${f.leadStatus}` : sql``
+      }${
+        // Same rule as the job's lead count: everything except REJECTED; old results by relevance threshold.
+        f.jobId && !yes(f.includeFiltered) && !f.leadStatus
+          ? sql` and ((select j.min_relevance from discovery_jobs j where j.id = r.job_id) = 0 or (case when r.lead_status is not null then r.lead_status <> 'REJECTED' else (r.relevance is null or r.relevance >= (select j.min_relevance from discovery_jobs j where j.id = r.job_id)) end))`
           : sql``
       })`
     );

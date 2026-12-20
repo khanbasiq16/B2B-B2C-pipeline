@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { linkedJobs, setCampaignDiscovery } from "../modules/leadDatabase/campaignDiscovery";
+import { jobStats } from "../modules/leadDatabase/jobs";
 import { eq, desc, and, sql, inArray, gte, lte } from "drizzle-orm";
 import { db } from "../db/client";
 import { campaignRuns, campaignScraperRuns, campaigns, leadEvents, leads, outreachProfiles, scraperConfigs, whatsappAccounts } from "../db/schema";
@@ -639,10 +641,36 @@ campaignsRouter.get("/:id/live-logs", async (req, res) => {
   });
 });
 
+/** GET /api/campaigns/:id/discovery-jobs — Lead Discovery jobs this campaign started (newest first). */
+campaignsRouter.get("/:id/discovery-jobs", async (req, res) => {
+  const [campaign] = await db.select({ id: campaigns.id, runId: campaigns.currentCampaignRunId }).from(campaigns).where(eq(campaigns.id, req.params.id));
+  if (!campaign) return res.status(404).json({ error: "not found" });
+  const jobs = await linkedJobs(campaign.id);
+  // Live counters for running jobs (final stats are stored only when a job completes).
+  const live = new Map<string, Record<string, number>>();
+  for (const j of jobs.slice(0, 3)) if (!j.completedAt || !Object.keys(j.stats ?? {}).length) live.set(j.id, await jobStats(j.id));
+  res.json({
+    jobs: jobs.map((j) => ({
+      id: j.id,
+      name: j.name,
+      status: j.status,
+      sources: j.sources,
+      stats: live.get(j.id) ?? j.stats,
+      campaignRunId: j.campaignRunId,
+      currentRun: j.campaignRunId === campaign.runId,
+      createdAt: j.createdAt,
+      completedAt: j.completedAt,
+    })),
+  });
+});
+
 campaignsRouter.delete("/:id", async (req, res) => {
   const campaignId = req.params.id;
   const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, campaignId));
   if (!campaign) return res.status(404).json({ error: "not found" });
+
+  // Its Lead Discovery jobs stop too (the leads they found stay in the Lead Database).
+  await setCampaignDiscovery(campaignId, "cancel");
 
   await removeCampaignJobs(campaignId);
   await db.delete(campaigns).where(eq(campaigns.id, campaignId));

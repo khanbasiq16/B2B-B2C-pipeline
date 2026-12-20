@@ -1,4 +1,5 @@
 import type { DiscoveryLocation } from "../../../db/schema";
+import type { TargetCategory } from "../classification/taxonomy";
 
 /** One concrete search a source runs: one location with the job's terms. */
 export interface DiscoveryQuery {
@@ -11,6 +12,30 @@ export interface DiscoveryQuery {
   limit: number;
   /** Seed URLs (url_list source only). */
   seedUrls?: string[];
+  /** Business types the job wants (contractors, suppliers, …); shapes the generated search phrasings. */
+  businessTypes?: TargetCategory[] | null;
+}
+
+/** What a search provider said about a result: kept with the record so classification can use it. */
+export interface SearchMeta {
+  source: string;
+  /** The exact phrasing that found it. */
+  query: string;
+  /** 1-based position in that search's results. */
+  rank: number | null;
+  title?: string | null;
+  url?: string | null;
+  snippet?: string | null;
+  /** Short description (Wikipedia/Wikidata description). */
+  description?: string | null;
+  /** Encyclopedic classes ("hotel chain", "U.S. state"). */
+  instanceOf?: string[];
+  /** Encyclopedic industries ("roofing"). */
+  industries?: string[];
+  /** Human-readable country evidence ("Wikidata country/HQ: US"). */
+  countryEvidence?: string[];
+  /** Country codes that are facts about the business (not the searched location). */
+  sourceCountries?: string[];
 }
 
 /** Common shape every source normalizes into before deduplication. */
@@ -33,6 +58,8 @@ export interface NormalizedBusiness {
   social?: Record<string, string>;
   /** True when companyName is only a guess (e.g. from a page title or domain). */
   nameIsGuess?: boolean;
+  /** Search provider metadata (keyword sources). */
+  searchMeta?: SearchMeta;
 }
 
 export interface SourcePage<Raw = unknown> {

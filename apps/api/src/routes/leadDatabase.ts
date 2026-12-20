@@ -33,6 +33,9 @@ import {
 } from "../modules/leadDatabase/jobs";
 import { listJobEvents } from "../modules/leadDatabase/jobEvents";
 import { expandQueries } from "../modules/leadDatabase/keyword/queryExpansion";
+import { knowledgeSearchQueries, webSearchQueries } from "../modules/leadDatabase/classification/queries";
+import { jobTaxonomy, requalifyJob, settingsForJob } from "../modules/leadDatabase/classification/service";
+import { describeBusinessTypes } from "../modules/leadDatabase/classification/qualification";
 import { leadFilterSchema, leadFilterWhere, leadOrder, listSchema } from "../modules/leadDatabase/query";
 import { directoryConfigSchema } from "../modules/leadDatabase/sources/directory";
 import { listSources, syncSourceRegistry } from "../modules/leadDatabase/sources/registry";
@@ -105,6 +108,8 @@ leadDatabaseRouter.get("/leads", async (req, res) => {
         whatsapp: businessLeads.whatsapp,
         whatsappSource: businessLeads.whatsappSource,
         aiCategory: sql<string | null>`${businessLeads.aiClassification}->>'category'`,
+        businessLabel: sql<string | null>`${businessLeads.classification}->>'label'`,
+        businessCategory: sql<string | null>`${businessLeads.classification}->>'category'`,
         city: businessLeads.city,
         state: businessLeads.state,
         country: businessLeads.country,
@@ -323,6 +328,18 @@ leadDatabaseRouter.get("/jobs/:id", async (req, res) => {
           skipReason: discoveryResults.skipReason,
           relevance: discoveryResults.relevance,
           relevanceReasons: discoveryResults.relevanceReasons,
+          leadStatus: discoveryResults.leadStatus,
+          businessCategory: discoveryResults.businessCategory,
+          businessLabel: discoveryResults.businessLabel,
+          industry: discoveryResults.industry,
+          businessTypeConfidence: discoveryResults.businessTypeConfidence,
+          countryStatus: discoveryResults.countryStatus,
+          countryConfidence: discoveryResults.countryConfidence,
+          contactQuality: discoveryResults.contactQuality,
+          sourceReliability: discoveryResults.sourceReliability,
+          decision: sql<string | null>`${discoveryResults.qualification}->>'decision'`,
+          countrySummary: sql<string | null>`${discoveryResults.qualification}->'country'->>'summary'`,
+          foundVia: sql<string | null>`coalesce(${discoveryResults.qualification}->'search'->>'query', ${discoveryResults.record}->'searchMeta'->>'query')`,
           createdAt: discoveryResults.createdAt,
         })
         .from(discoveryResults)
@@ -332,8 +349,16 @@ leadDatabaseRouter.get("/jobs/:id", async (req, res) => {
         .limit(200),
     ]);
     const loc = job.locations.find((l) => l.countryCode) ?? job.locations[0];
-    const plan = expandQueries({ keywords: job.keywords, category: job.category, industry: job.industry, countryCode: loc?.countryCode, countryName: loc?.country });
-    res.json({ job, stats, sources, results: recent, plan: { queries: plan.queries } });
+    const tax = jobTaxonomy(job);
+    const settings = settingsForJob(job);
+    const base = { keywords: job.keywords, category: job.category, industry: job.industry, countryCode: loc?.countryCode, countryName: loc?.country, place: [loc?.city, loc?.state].filter(Boolean).join(", ") || null, businessTypes: settings.businessTypes };
+    res.json({
+      job,
+      stats,
+      sources,
+      results: recent,
+      plan: { queries: webSearchQueries(base), knowledgeQueries: knowledgeSearchQueries(base), industry: tax.label, businessTypes: settings.businessTypes, lookingFor: describeBusinessTypes(settings.businessTypes, tax), settings },
+    });
   } catch (err) {
     sendError(res, err);
   }
@@ -357,11 +382,17 @@ leadDatabaseRouter.post("/preview-queries", async (req, res) => {
       industry: z.string().trim().max(200).optional().nullable(),
       countryCode: z.string().trim().length(2).optional().nullable(),
       country: z.string().trim().max(100).optional().nullable(),
+      state: z.string().trim().max(100).optional().nullable(),
+      city: z.string().trim().max(100).optional().nullable(),
+      businessTypes: z.array(z.enum(["CONTRACTOR", "SUPPLIER", "MANUFACTURER", "RELATED"])).max(4).optional(),
     })
     .safeParse(req.body ?? {});
   if (!q.success) return res.status(400).json({ error: "invalid input" });
-  const e = expandQueries({ ...q.data, countryName: q.data.country ?? null });
-  res.json(e);
+  const place = [q.data.city, q.data.state].filter(Boolean).join(", ") || null;
+  const base = { ...q.data, countryName: q.data.country ?? null, place, businessTypes: q.data.businessTypes ?? null };
+  const e = expandQueries(base);
+  const tax = jobTaxonomy({ keywords: q.data.keywords, category: q.data.category ?? null, industry: q.data.industry ?? null });
+  res.json({ ...e, queries: webSearchQueries(base), knowledgeQueries: knowledgeSearchQueries(base), industry: tax.label, industryKnown: !tax.id.startsWith("generic:"), categoryLabels: tax.categoryLabels });
 });
 
 /** Live log: events after the `after` cursor (event id), oldest first. Poll with the last id seen. */
@@ -385,6 +416,16 @@ leadDatabaseRouter.post("/jobs/:id/pause", writeLimiter, jobAction(pauseJob));
 leadDatabaseRouter.post("/jobs/:id/resume", writeLimiter, jobAction(resumeJob));
 leadDatabaseRouter.post("/jobs/:id/cancel", writeLimiter, jobAction(cancelJob));
 leadDatabaseRouter.post("/jobs/:id/retry", writeLimiter, jobAction(retryJob));
+/** Re-classifies every lead of a job with the current rules (no crawling, no outreach). */
+leadDatabaseRouter.post(
+  "/jobs/:id/requalify",
+  writeLimiter,
+  jobAction(async (id) => {
+    const job = await getJob(id);
+    if (!job) throw Object.assign(new Error("job not found"), { status: 404 });
+    return requalifyJob(job);
+  })
+);
 leadDatabaseRouter.delete("/jobs/:id", writeLimiter, async (req, res) => {
   try {
     await deleteJob(req.params.id);

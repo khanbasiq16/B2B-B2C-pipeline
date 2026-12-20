@@ -265,6 +265,33 @@ export async function pullLocalModel(
   return { ok: true };
 }
 
+export interface ModelFiles {
+  /** The model weights (largest layer), as the runtime reports it in its Modelfile. */
+  blobPath: string | null;
+  /** The manifest that names the model's layers. */
+  manifestPath: string | null;
+}
+
+/** Where a model's files live inside the runtime (from /api/show), e.g. /root/.ollama/models/blobs/sha256-…. */
+export async function localModelFiles(model: string, modelsDir: string, baseUrl?: string | null): Promise<ModelFiles> {
+  let blobPath: string | null = null;
+  try {
+    const res = await call(baseUrl ?? null, "/api/show", { method: "POST", body: JSON.stringify({ model }) }, 10_000);
+    if (res.ok) {
+      const body = (await res.json()) as { modelfile?: string };
+      blobPath = body.modelfile?.split("\n").find((l) => l.startsWith("FROM "))?.slice(5).trim() || null;
+    }
+  } catch {
+    /* the path is informational; never fail the status page over it */
+  }
+  // "qwen2.5:1.5b" → manifests/registry.ollama.ai/library/qwen2.5/1.5b; "user/model:tag" keeps its namespace.
+  const [name, tag = "latest"] = model.split(":");
+  const parts = name.split("/");
+  const repo = parts.length === 1 ? `registry.ollama.ai/library/${name}` : parts.length === 2 ? `registry.ollama.ai/${name}` : name;
+  const manifestPath = `${modelsDir.replace(/\/+$/, "")}/manifests/${repo}/${tag}`;
+  return { blobPath, manifestPath };
+}
+
 export async function deleteLocalModel(
   model: string,
   baseUrl?: string | null

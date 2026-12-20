@@ -13,6 +13,7 @@ import { computeConfidence, computeLeadScore } from "./scoring";
 import { getAdapter } from "./sources/registry";
 import { redis } from "../../lib/redis";
 import { classifyBusiness } from "./classify";
+import { assessEmails, type EmailAssessment } from "./classification/contacts";
 
 const SLOWDOWN_WAITS = 3;
 const SLOWDOWN_BASE_MS = 10 * 60_000;
@@ -72,7 +73,7 @@ export function choosePrimaryEmail(candidates: EmailValidation[], domain: string
   );
 }
 
-async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlResult, validations: Map<string, EmailValidation>) {
+async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlResult, validations: Map<string, EmailValidation>, assessment: EmailAssessment | null) {
   const [crawl] = await db
     .insert(websiteCrawls)
     .values({
@@ -97,6 +98,18 @@ async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlRe
         externalLinks: result.externalLinks ?? [],
         whatsapp: result.whatsapp ?? [],
         finalUrl: result.finalUrl,
+        structuredCountries: result.structuredCountries ?? [],
+        postalAddresses: result.postalAddresses ?? [],
+        schemaTypes: result.schemaTypes ?? [],
+        // What was filtered out of the extracted emails, and why (kept addresses are in business_contacts).
+        emailFilter: assessment
+          ? {
+              summary: assessment.summary,
+              directoryPages: assessment.directoryPages,
+              dropped: assessment.dropped.slice(0, 50).map((d) => ({ email: d.email, category: d.category, reason: d.reason, sourcePage: d.sourcePage })),
+              droppedCount: assessment.dropped.length,
+            }
+          : null,
       },
       error: result.error ?? null,
       completedAt: new Date(),
@@ -107,6 +120,7 @@ async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlRe
   const rows = [
     ...result.emails.map((e) => {
       const v = validations.get(e.email);
+      const a = assessment?.kept.find((k) => k.email === e.email);
       return {
         businessLeadId: lead.id,
         crawlId: crawl.id,
@@ -118,6 +132,8 @@ async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlRe
         contactType: v?.type ?? null,
         verificationStatus: v?.status ?? "UNKNOWN",
         validation: v ? ({ ...v.checks, roleBased: v.roleBased, checkedAt: v.checkedAt } as Record<string, unknown>) : null,
+        emailCategory: a?.category ?? null,
+        evidence: a ? ({ ...a.evidence, reason: a.reason } as Record<string, unknown>) : null,
         lastSeenAt: now,
       };
     }),
@@ -168,7 +184,13 @@ async function persistCrawl(lead: BusinessLead, job: Job | null, result: CrawlRe
       .values(row)
       .onConflictDoUpdate({
         target: [businessContacts.businessLeadId, businessContacts.type, businessContacts.normalized],
-        set: { lastSeenAt: now, crawlId: crawl.id, verificationStatus: row.verificationStatus, validation: row.validation },
+        set: {
+          lastSeenAt: now,
+          crawlId: crawl.id,
+          verificationStatus: row.verificationStatus,
+          validation: row.validation,
+          ...("emailCategory" in row ? { emailCategory: row.emailCategory, evidence: row.evidence } : {}),
+        },
       });
   }
 }
@@ -293,6 +315,15 @@ export async function enrichBusinessLead(leadId: string, job: Job | null, opts: 
     result.whatsapp = [];
   }
   if (!want("extractSocial")) result.social = {};
+  // Keep only emails that belong to the business: its own domain (or declared in its structured data),
+  // not other organisations' addresses or a staff directory's personal list.
+  let assessment: EmailAssessment | null = null;
+  if (result.emails.length > 0) {
+    assessment = assessEmails(result.emails, [lead.domain, result.domain], result.businessName ?? lead.companyName);
+    const kept = new Set(assessment.kept.map((k) => k.email));
+    result.emails = result.emails.filter((e) => kept.has(e.email));
+    if (result.primaryEmail && !kept.has(result.primaryEmail)) result.primaryEmail = assessment.kept[0]?.email ?? null;
+  }
   if (!want("extractBusinessInfo")) {
     result.description = null;
     result.address = null;
@@ -310,7 +341,7 @@ export async function enrichBusinessLead(leadId: string, job: Job | null, opts: 
         : { email, status: "UNKNOWN", type: "OTHER", roleBased: false, checks: { syntax: true, disposable: false, domainResolves: null, mx: null }, checkedAt: new Date().toISOString() }
     );
   }
-  await persistCrawl(lead, job, result, validations);
+  await persistCrawl(lead, job, result, validations, assessment);
 
   // Primary email: replace the current one only with a strictly better one.
   const best = choosePrimaryEmail([...validations.values()], lead.domain);

@@ -8,6 +8,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { cn } from "@/lib/cn";
 import { LiveActivityItem } from "./LiveActivityItem";
+import { CopyTextButton } from "@/components/ui/CopyTextButton";
 import type { LiveLogsResponse } from "@/types";
 
 const COUNTERS: { key: keyof LiveLogsResponse["counters"]; label: string; tone: string }[] = [
@@ -17,6 +18,21 @@ const COUNTERS: { key: keyof LiveLogsResponse["counters"]; label: string; tone: 
   { key: "failed", label: "Failed", tone: "text-danger" },
   { key: "skipped", label: "Skipped", tone: "text-ink-muted" },
 ];
+
+/** Campaign activity as plain text: campaign-level events, then each lead's history. */
+function activityText(logs: LiveLogsResponse): string {
+  const line = (at: string, status: string, message: string) => `${new Date(at).toISOString()}  ${status.padEnd(16)} ${message}`;
+  const out: string[] = [];
+  if (logs.campaignEvents?.length) {
+    out.push("== Campaign");
+    for (const e of logs.campaignEvents) out.push(line(e.createdAt, e.status, e.message));
+  }
+  for (const l of logs.leadLogs) {
+    out.push("", `== ${l.lead.companyName}${l.lead.email ? ` <${l.lead.email}>` : ""}`);
+    for (const e of l.events) out.push(line(e.createdAt, e.status, e.message));
+  }
+  return out.join("\n").trim();
+}
 
 export function LiveActivityPanel({
   logs,
@@ -62,6 +78,7 @@ export function LiveActivityPanel({
           <Badge tone="neutral">IDLE</Badge>
         )}
         <span className="flex-1" />
+        <CopyTextButton getText={() => (logs ? activityText(logs) : "")} disabled={!logs || (logs.leadLogs.length === 0 && !logs.campaignEvents?.length)} />
         <Button size="sm" onClick={() => setExpanded(new Set(filtered.map((l) => l.lead.id)))}>
           <ChevronsUpDown size={12} />
           Expand All

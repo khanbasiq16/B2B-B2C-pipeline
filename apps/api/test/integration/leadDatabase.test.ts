@@ -294,7 +294,7 @@ describe.runIf(DB_TESTS)("Lead Database: discovery jobs → leads → campaigns 
   });
 
   it("keyword discovery: generated queries → open knowledge search → crawl → relevance → local index", async () => {
-    for (const k of await redis.keys("discovery:cache:open_knowledge_v2:*")) await redis.del(k);
+    for (const k of await redis.keys("discovery:cache:open_knowledge_v*")) await redis.del(k);
     for (const k of await redis.keys("discovery:slowdown:*")) await redis.del(k);
     // Wikimedia APIs answered by a fake; the websites are the real local fixture servers.
     const searches: string[] = [];
@@ -331,8 +331,8 @@ describe.runIf(DB_TESTS)("Lead Database: discovery jobs → leads → campaigns 
     expect(new Set(searches).size).toBe(searches.length);
 
     const results = await db.select().from(discoveryResults).where(eq(discoveryResults.jobId, job.id));
-    // The French bakery was rejected before crawling; nothing about it entered the Lead Database.
-    expect(results.find((r) => r.externalId === "wikidata:Q902")).toMatchObject({ outcome: "SKIPPED", skipReason: "based in FR, not GB", businessLeadId: null });
+    // The (French) bakery was rejected before crawling from its description; nothing about it entered the Lead Database.
+    expect(results.find((r) => r.externalId === "wikidata:Q902")).toMatchObject({ outcome: "SKIPPED", skipReason: 'no construction evidence in its description ("Bakery")', businessLeadId: null });
     const [alphaRes] = results.filter((r) => r.externalId === "wikidata:Q901");
     const [lead] = await db.select().from(businessLeads).where(eq(businessLeads.id, alphaRes.businessLeadId!));
     expect(alphaRes.outcome).toBe("MERGED"); // the same site found by the first job
@@ -341,8 +341,12 @@ describe.runIf(DB_TESTS)("Lead Database: discovery jobs → leads → campaigns 
 
     await processCrawlJob(job.id, lead.id, { resolver });
     const [scored] = await db.select().from(discoveryResults).where(and(eq(discoveryResults.jobId, job.id), eq(discoveryResults.businessLeadId, lead.id)));
-    expect(scored.relevance).toBeGreaterThanOrEqual(40);
-    expect(scored.relevanceReasons!.join(" ")).toMatch(/located in GB \(phone\)/);
+    expect(scored.relevance).toBeGreaterThanOrEqual(60);
+    expect(scored.leadStatus).toBe("QUALIFIED");
+    expect(scored.countryStatus).toBe("LIKELY"); // a UK phone only: likely, not confirmed
+    expect(scored.relevanceReasons!.join(" ")).toMatch(/Country: UK — likely \(phone number only\)/);
+    // The job's category is never copied onto a lead found by keyword search.
+    expect(slowNew.category).toBeNull();
     const [crawled] = await db.select().from(businessLeads).where(eq(businessLeads.id, lead.id));
     expect(crawled.siteText).toMatch(/Construction and renovation/);
 
@@ -352,8 +356,10 @@ describe.runIf(DB_TESTS)("Lead Database: discovery jobs → leads → campaigns 
     const [slowLead] = await db.select().from(businessLeads).where(eq(businessLeads.id, slowRes.businessLeadId!));
     expect(slowLead.crawlStatus).toBe("PENDING");
     const events = (await listJobEvents(job.id, 0, 500)).map((e) => `${e.type}|${e.message}`).join("\n");
-    expect(events).toMatch(/plan\|Generated \d+ search queries/);
-    expect(events).toMatch(/relevance\|127\.0\.0\.2: relevance \d+\/100 — qualified/);
+    expect(events).toMatch(/plan\|Wikipedia search plan for United Kingdom: "Construction Companies in UK"/);
+    expect(events).toMatch(/qualify\|REJECTED before crawl: Gamma Bakery .* no construction evidence/);
+    expect(events).toMatch(/classify\|127\.0\.0\.2 — Industry: Construction \(\d+\/100\) · Type: .* · Country: UK — likely/);
+    expect(events).toMatch(/qualify\|QUALIFIED 127\.0\.0\.2: Qualified as Construction/);
     expect(events).toMatch(/127\.0\.0\.5 asked us to slow down \(homepage returned HTTP 429\); trying again in 10 min/);
 
     // Our own index now finds the crawled business by its site text.

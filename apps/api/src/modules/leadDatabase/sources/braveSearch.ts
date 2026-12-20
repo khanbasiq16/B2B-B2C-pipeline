@@ -4,7 +4,7 @@ import { isDirectoryDomain } from "../../discovery/search/directories";
 import { nameFromTitle } from "../../discovery/search/candidates";
 import { stripTracking } from "../../discovery/search/serpParser";
 import { SourceError, type DiscoveryQuery, type DiscoverySourceAdapter, type NormalizedBusiness, type SourceContext } from "./types";
-import { expandQueries } from "../keyword/queryExpansion";
+import { webSearchQueries } from "../classification/queries";
 
 /**
  * Brave Search API (an independent web index with an official, keyed API —
@@ -17,6 +17,9 @@ export interface BraveResult {
   title?: string;
   url?: string;
   description?: string;
+  /** Added by search(): the phrasing and 1-based position that found this result. */
+  _query?: string;
+  _rank?: number;
 }
 
 const ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
@@ -47,7 +50,7 @@ export const braveSearchAdapter: DiscoverySourceAdapter<BraveResult> = {
     // Cursor: which generated phrasing, and which result page of it.
     const c = typeof cursor === "object" && cursor !== null ? (cursor as { v: number; o: number }) : { v: 0, o: 0 };
     const place = [query.location.city, query.location.state].filter(Boolean).join(", ") || null;
-    const phrasings = expandQueries({ keywords: query.keywords, category: query.category, industry: query.industry, countryCode: query.location.countryCode, countryName: query.location.country, place }).queries;
+    const phrasings = webSearchQueries({ keywords: query.keywords, category: query.category, industry: query.industry, countryCode: query.location.countryCode, countryName: query.location.country, place, businessTypes: query.businessTypes });
     const q = phrasings[c.v] ?? phrasings[0] ?? "";
     const offset = c.o;
     const params = new URLSearchParams({ q, count: String(PAGE_SIZE), offset: String(offset) });
@@ -62,7 +65,8 @@ export const braveSearchAdapter: DiscoverySourceAdapter<BraveResult> = {
     const records = json.web?.results ?? [];
     const more = records.length === PAGE_SIZE && offset < MAX_PAGES_PER_PHRASING - 1 && json.query?.more_results_available !== false;
     const next = more ? { v: c.v, o: offset + 1 } : c.v + 1 < phrasings.length ? { v: c.v + 1, o: 0 } : null;
-    return { records, nextCursor: next, label: q };
+    // Keep the phrasing and position with each result: classification and logs use them.
+    return { records: records.map((r, i) => ({ ...r, _query: q, _rank: offset * PAGE_SIZE + i + 1 })), nextCursor: next, label: q };
   },
   normalize(r: BraveResult, query: DiscoveryQuery): NormalizedBusiness | null {
     if (!r.url) return null;
@@ -81,11 +85,17 @@ export const braveSearchAdapter: DiscoverySourceAdapter<BraveResult> = {
       nameIsGuess: true,
       website: origin,
       description: r.description?.replace(/<[^>]+>/g, "").slice(0, 500) ?? null,
-      city: query.location.city ?? null,
-      state: query.location.state ?? null,
-      country: query.location.country ?? null,
-      countryCode: query.location.countryCode ?? null,
-      category: query.category ?? query.industry ?? null,
+      // The searched location and category are what was asked for, not facts about this result:
+      // country comes from the crawl (address, phone), never from the query.
+      searchMeta: {
+        source: "brave_search",
+        query: r._query ?? "",
+        rank: r._rank ?? null,
+        title: r.title ?? null,
+        url: stripTracking(r.url),
+        snippet: r.description?.replace(/<[^>]+>/g, "").slice(0, 500) ?? null,
+        countryEvidence: query.location.countryCode ? [`search restricted to ${query.location.countryCode} (not evidence of location)`] : [],
+      },
     };
   },
 };

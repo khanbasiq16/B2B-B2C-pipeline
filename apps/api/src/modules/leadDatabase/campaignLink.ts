@@ -153,7 +153,10 @@ export async function addLeadsToCampaign(input: {
       campaignId: campaign.id,
       campaignRunId: run.id,
       status: "Campaign Updated",
-      message: `${input.actor} added ${result.added} lead(s) from the Lead Database (${result.alreadyInCampaign} already in campaign, ${result.skipped.length} skipped)`,
+      message:
+        ids.length === 1 && rows[0]
+          ? `${input.actor} added ${rows[0].companyName}${rows[0].domain ? ` (${rows[0].domain})` : ""}${rows[0].email ? ` <${rows[0].email}>` : ""} to the campaign`
+          : `${input.actor} added ${result.added} lead(s) from the Lead Database (${result.alreadyInCampaign} already in campaign, ${result.skipped.length} skipped)`,
     });
   }
   log.info({ campaignId: campaign.id, actor: input.actor, added: result.added, already: result.alreadyInCampaign, skipped: result.skipped.length }, "leads added to campaign");

@@ -6,7 +6,7 @@ import { logger } from "../../lib/logger";
 const log = logger.child({ module: "leadDatabase:events" });
 
 export type JobEventLevel = "info" | "success" | "warning" | "error";
-export type JobEventType = "job" | "plan" | "source" | "search" | "lead" | "crawl" | "relevance" | "retry";
+export type JobEventType = "job" | "plan" | "source" | "search" | "lead" | "crawl" | "relevance" | "retry" | "classify" | "qualify";
 
 /** Appends one line to a job's live log. Never throws: logging must not break discovery. */
 export async function logJobEvent(jobId: string, level: JobEventLevel, type: JobEventType, message: string, payload?: Record<string, unknown>) {

@@ -27,6 +27,7 @@ AI, MCP servers, SMTP and admin users).
 14. [MCP servers](#mcp-servers)
     · [Discovery engine](#discovery-engine-google-search-capture--website-crawler)
     · [Lead Database](#lead-database-multi-source-discovery)
+    · [Lead qualification](#lead-qualification-industry-business-type-country)
 15. [Outreach profile & email generation](#outreach-profile--email-generation)
     · [AI outreach, review & WhatsApp](#ai-outreach-review--whatsapp)
 16. [Email sending (SMTP)](#email-sending-smtp)
@@ -364,6 +365,8 @@ Migration history:
 | `0016_app_settings` | Runtime settings set from the dashboard (TEST_MODE switch) |
 | `0017_discovery_job_events` | Live log of each discovery job (events shown on the job page) |
 | `0018_keyword_discovery` | Keyword engine: job `min_relevance`/`expand_links`, result relevance + reasons, lead `site_text`, full-text `search_vector` |
+| `0020_lead_qualification` | Per job result: `lead_status`, business category/label, industry, business-type confidence, country status/confidence, contact quality, source reliability, full `qualification` JSON; lead `classification`; contact `email_category` + `evidence` |
+| `0021_campaign_discovery_link` | `discovery_jobs.campaign_id` / `campaign_run_id`: a Lead Database campaign's own discovery job |
 | `0019_outreach_channels_whatsapp` | Campaign channel / approval / WhatsApp account / AI profile; multiple AI outreach profiles; email review columns; WhatsApp numbers + AI classification on leads; Custom Crawler job options; `whatsapp_accounts`, encrypted `whatsapp_auth_state`, `outreach_messages`, `message_delivery_events`, `contact_consent_records` |
 
 ---
@@ -555,6 +558,45 @@ goes into a campaign. Full details: [docs/LEAD_DATABASE.md](docs/LEAD_DATABASE.m
 
 Not yet verified live: Overpass (public server was at capacity), Brave (no key), Instagram (no token);
 Facebook/LinkedIn/YouTube/Google Places are not implemented. See the roadmap.
+
+### Lead Database campaigns run Lead Discovery automatically
+
+A campaign with Lead Source **Lead Database** and no hand-picked leads starts a Lead Discovery job when you press **Start**.
+The job uses the campaign's industry, keywords and location, and the sources OpenStreetMap, Brave (if configured), Wikipedia and Our index.
+
+- **Which leads are added:** each lead the job marks QUALIFIED or PARTIALLY_ENRICHED is added to the campaign at once (Leads tab). It still needs a usable, non-suppressed email; otherwise it is logged as skipped.
+- **Business types:** an industry such as "Roofing Contractors" asks for contractors only, so manufacturers and distributors are left out.
+- **Waiting and finishing:** the campaign stays in ENRICHING while the job runs. When the target is reached the job is cancelled and the campaign moves on to qualification. Sending still follows the campaign's TEST/LIVE mode and approval settings.
+- **Pause, Resume, Stop and Delete** on the campaign also pause, resume or cancel its discovery job.
+- **Logs:** the Overview and Live Activity tabs show the job's counters and its live log. **Copy logs** copies the whole job log, and the activity panel's **Copy logs** copies the campaign's activity.
+- **Endpoint:** `GET /api/campaigns/:id/discovery-jobs`.
+- **Manual leads:** leads added by hand from Leads Database are used as they are; no new search is run.
+
+### Lead qualification (industry, business type, country)
+
+Every discovered business is classified before it counts as a lead
+(`apps/api/src/modules/leadDatabase/classification/`):
+
+| Step | What happens |
+|---|---|
+| Search plan | Industries with a taxonomy (roofing, plumbing, HVAC) get specific, business-type-aware queries using the selected state/city ("residential roofing contractor Arkansas, USA", "roofing supply company USA"). Wikipedia searches only company articles (`hastemplate:"Infobox company"`). Other industries use the keyword expansion. |
+| Search metadata | Each result keeps its title, URL, snippet, query, rank and — for Wikipedia/Wikidata — description, intro, "instance of" and "industry". The searched location and category are **never** copied onto a result. |
+| Pre-qualification | Obviously unrelated results (government, universities, sports, hotels, transport, retail, automotive, …) and results whose description shows no industry evidence are rejected **before crawling**, with the reason in the live log. Uncertain ones are crawled. |
+| Classification | Two separate scores: **industry relevance** (0–100) and **business type** (contractor / supplier / manufacturer / related / unrelated) with its own confidence. Generic words (contractor, service, repair, installation, estimate, book) never prove an industry; "Red Roof Inn" or a stadium's "retractable roof" are not roofing. |
+| Country | Evidence-based: company address (schema.org or a postal address on any page), encyclopedic HQ, phone country, country domain. `CONFIRMED` / `LIKELY` / `UNKNOWN` / `MISMATCH`; mentioning a country is never enough; multi-location companies are not rejected for also operating elsewhere. |
+| Contacts | Emails are kept only when they belong to the business (own or matching domain, or the single inbox on its contact page); staff-directory pages contribute only general inboxes; every email stores category (GENERAL, SALES, SUPPORT, DEPARTMENT, PERSONAL, FREEMAIL, EXTERNAL), source page, page title, method and reason. MX validity is never shown as mailbox deliverability. |
+| Decision | `QUALIFIED`, `PARTIALLY_ENRICHED` (e.g. phone only), `CONTACT_MISSING`, `CRAWL_FAILED` (relevant from search evidence but the site could not be read), `NEEDS_REVIEW` (uncertain), `REJECTED` — with five separate scores (industry, type, geography, contact quality, source reliability) and the reasons. A phone number or a US address never qualifies a business by itself. |
+
+**Choosing business types** (New Discovery → Qualification): all businesses in the industry (default),
+contractors only, contractors + suppliers, suppliers + manufacturers, or all incl. associations/software.
+"Qualify at relevance" (default 60) and "Reject below" (the job's min relevance, default 40) are
+configurable; "Require a confirmed country" makes a phone-only match go to review.
+
+**Re-check leads** on a job page (or `POST /api/lead-database/jobs/:id/requalify`) re-classifies a job's
+leads with the current rules from stored data — no crawling, nothing sent.
+
+Add an industry by adding an entry to `classification/taxonomy.ts` (core terms, false friends, type
+terms, search phrasings); industries without an entry are built from the job's own keywords.
 
 ---
 

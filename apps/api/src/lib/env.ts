@@ -45,6 +45,12 @@ export const env = {
   // Local LLM runtime. The service name (not localhost) is the correct default
   // inside Docker; a host-run API can override it to http://localhost:11434.
   OLLAMA_BASE_URL: str("OLLAMA_BASE_URL", "http://ollama:11434"),
+  /** Where Ollama keeps models inside its container (shown on Settings → Local AI). */
+  OLLAMA_MODELS_DIR: str("OLLAMA_MODELS_DIR", "/root/.ollama/models"),
+  /** Docker volume holding the models (docker-compose sets it from the project name). Empty when not run by compose. */
+  OLLAMA_MODELS_VOLUME: str("OLLAMA_MODELS_VOLUME", ""),
+  /** Optional: the same folder as seen from the host, if you know it (overrides the Docker Desktop guess). */
+  OLLAMA_MODELS_HOST_PATH: str("OLLAMA_MODELS_HOST_PATH", ""),
   // Local models are far slower than hosted APIs, especially on CPU — a cloud
   // -sized timeout would abort perfectly healthy generations.
   LOCAL_LLM_TIMEOUT_MS: int("LOCAL_LLM_TIMEOUT_MS", 180_000),

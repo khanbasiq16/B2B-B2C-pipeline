@@ -1,6 +1,6 @@
 import { normalizeDomain } from "../../../lib/cleaning";
 import { isDirectoryDomain } from "../../discovery/search/directories";
-import { expandQueries } from "../keyword/queryExpansion";
+import { knowledgeSearchQueries } from "../classification/queries";
 import { cached } from "./context";
 import { SourceError, type DiscoveryQuery, type DiscoverySourceAdapter, type NormalizedBusiness, type SourceContext } from "./types";
 
@@ -17,18 +17,13 @@ import { SourceError, type DiscoveryQuery, type DiscoverySourceAdapter, type Nor
 
 const WP_API = "https://en.wikipedia.org/w/api.php";
 const WD_API = "https://www.wikidata.org/w/api.php";
-const PAGE_SIZE = 25;
+/** extracts (intro text) are served for at most 20 pages per request. */
+const PAGE_SIZE = 20;
 const CACHE_TTL = 7 * 24 * 3600;
 const MAX_LAG_RETRIES = 3;
 /** Overridable in tests. */
 export const timing = { sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)) };
 const sleep = (ms: number) => timing.sleep(ms);
-
-const DEMONYM: Record<string, string> = {
-  US: "American", GB: "British", CA: "Canadian", AU: "Australian", PK: "Pakistani", IN: "Indian", DE: "German", FR: "French",
-  IT: "Italian", ES: "Spanish", NL: "Dutch", CN: "Chinese", JP: "Japanese", TR: "Turkish", BR: "Brazilian", MX: "Mexican",
-  AE: "Emirati", IE: "Irish", NZ: "New Zealand", ZA: "South African", SE: "Swedish", DK: "Danish", PL: "Polish", PT: "Portuguese",
-};
 
 export interface KnowledgeRecord {
   title: string;
@@ -38,26 +33,25 @@ export interface KnowledgeRecord {
   /** ISO 3166-1 alpha-2 codes from P17 (country) and P159 (HQ location's country, when it is a country). */
   countryCodes: string[];
   query: string;
+  /** Position in the search results (1 = first). */
+  rank?: number;
+  /** First sentences of the article. */
+  extract?: string | null;
+  /** Wikidata "instance of" (P31) labels, e.g. "hotel chain", "U.S. state". */
+  instanceOf?: string[];
+  /** Wikidata "industry" (P452) labels, e.g. "roofing". */
+  industries?: string[];
 }
 
 interface Cursor {
   v: number;
 }
 
-/** Search phrasings for Wikipedia: the generated queries plus "<product> company/brand <demonym>" forms. */
+/** Search phrasings for Wikipedia: company-shaped, business-type-aware, restricted to company articles where possible. */
 export function knowledgeQueries(q: DiscoveryQuery): string[] {
   const cc = q.location.countryCode?.toUpperCase() ?? null;
-  const e = expandQueries({ keywords: q.keywords, category: q.category, industry: q.industry, countryCode: cc, countryName: q.location.country });
-  const dem = cc ? DEMONYM[cc] ?? q.location.country ?? "" : "";
-  const extra: string[] = [];
-  for (const p of e.products.slice(0, 2)) {
-    extra.push(`${p} brand ${dem}`.trim(), `${p} company ${dem}`.trim());
-    const material = p.split(" ").slice(0, -1).join(" ");
-    for (const r of e.related.slice(0, 1)) extra.push(`${material} ${r} company ${dem}`.replace(/\s+/g, " ").trim());
-    for (const t of e.businessTypes.slice(0, 1)) extra.push(`${p} ${t} ${dem}`.trim());
-  }
-  const all = [...e.queries.slice(0, 4), ...extra, ...e.queries.slice(4)];
-  return [...new Map(all.map((x) => [x.toLowerCase(), x])).values()].slice(0, 12);
+  const place = [q.location.city, q.location.state].filter(Boolean).join(", ") || null;
+  return knowledgeSearchQueries({ keywords: q.keywords, category: q.category, industry: q.industry, countryCode: cc, countryName: q.location.country, place, businessTypes: q.businessTypes }, 12);
 }
 
 async function getJson(ctx: SourceContext, base: string, params: Record<string, string>, attempt = 0): Promise<any> {
@@ -120,15 +114,19 @@ export function looksLikeOrganization(claims: any): boolean {
 
 /** One Wikipedia search → companies with an official website. */
 export async function searchKnowledge(query: string, ctx: SourceContext): Promise<KnowledgeRecord[]> {
-  return cached("open_knowledge_v2", { query }, CACHE_TTL, async () => {
+  return cached("open_knowledge_v3", { query }, CACHE_TTL, async () => {
     const wp = await getJson(ctx, WP_API, {
       action: "query",
       generator: "search",
       gsrsearch: query,
       gsrlimit: String(PAGE_SIZE),
       gsrnamespace: "0",
-      prop: "pageprops|description",
+      prop: "pageprops|description|extracts",
       ppprop: "wikibase_item",
+      exintro: "1",
+      explaintext: "1",
+      exsentences: "3",
+      exlimit: String(PAGE_SIZE),
     });
     const pages: any[] = wp?.query?.pages ?? [];
     const withItem = pages.filter((p) => p?.pageprops?.wikibase_item);
@@ -140,6 +138,10 @@ export async function searchKnowledge(query: string, ctx: SourceContext): Promis
     const countryItems = new Set<string>();
     for (const e of Object.values(entities)) for (const id of [...claimIds(e?.claims, "P17"), ...claimIds(e?.claims, "P159")]) countryItems.add(id);
     const iso = await countryCodes([...countryItems], ctx);
+    // Labels of the classes (P31) and industries (P452): the strongest evidence of what each result is.
+    const labelItems = new Set<string>();
+    for (const e of Object.values(entities)) for (const id of [...claimIds(e?.claims, "P31"), ...claimIds(e?.claims, "P452")]) labelItems.add(id);
+    const labels = await itemLabels([...labelItems], ctx);
 
     const out: KnowledgeRecord[] = [];
     for (const p of withItem) {
@@ -147,7 +149,33 @@ export async function searchKnowledge(query: string, ctx: SourceContext): Promis
       const site = claimStrings(e?.claims, "P856")[0];
       if (!site || !looksLikeOrganization(e?.claims)) continue;
       const codes = [...new Set([...claimIds(e?.claims, "P17"), ...claimIds(e?.claims, "P159")].map((id) => iso[id]).filter(Boolean))] as string[];
-      out.push({ title: p.title, description: p.description ?? null, qid: p.pageprops.wikibase_item, website: site, countryCodes: codes, query });
+      out.push({
+        title: p.title,
+        description: p.description ?? null,
+        qid: p.pageprops.wikibase_item,
+        website: site,
+        countryCodes: codes,
+        query,
+        rank: typeof p.index === "number" ? p.index : undefined,
+        extract: typeof p.extract === "string" ? p.extract.replace(/\s+/g, " ").trim().slice(0, 700) : null,
+        instanceOf: claimIds(e?.claims, "P31").map((id) => labels[id]).filter(Boolean),
+        industries: claimIds(e?.claims, "P452").map((id) => labels[id]).filter(Boolean),
+      });
+    }
+    return out;
+  });
+}
+
+async function itemLabels(ids: string[], ctx: SourceContext): Promise<Record<string, string>> {
+  if (ids.length === 0) return {};
+  return cached("wikidata_labels", ids.slice().sort(), 30 * 24 * 3600, async () => {
+    const out: Record<string, string> = {};
+    for (let i = 0; i < ids.length; i += 50) {
+      const wd = await getJson(ctx, WD_API, { action: "wbgetentities", ids: ids.slice(i, i + 50).join("|"), props: "labels", languages: "en" });
+      for (const [id, e] of Object.entries<any>(wd?.entities ?? {})) {
+        const label = e?.labels?.en?.value;
+        if (typeof label === "string") out[id] = label;
+      }
     }
     return out;
   });
@@ -205,16 +233,31 @@ export const openKnowledgeAdapter: DiscoverySourceAdapter<KnowledgeRecord> = {
     const domain = normalizeDomain(origin);
     if (!domain || isDirectoryDomain(domain)) return null;
     const wanted = query.location.countryCode?.toUpperCase();
+    // Country from Wikidata (country / HQ), never from what the job searched for.
     const cc = wanted && r.countryCodes.includes(wanted) ? wanted : r.countryCodes[0] ?? null;
     return {
       externalId: `wikidata:${r.qid}`,
       sourceUrl: `https://www.wikidata.org/wiki/${r.qid}`,
-      companyName: r.title.replace(/\s*\((company|brand|clothing|firm|manufacturer)\)$/i, ""),
+      companyName: r.title.replace(/\s*\((company|brand|clothing|firm|manufacturer|American company)\)$/i, ""),
       website: origin,
       description: r.description,
       countryCode: cc,
-      country: cc === wanted ? query.location.country ?? null : null,
-      category: query.category ?? query.industry ?? null,
+      country: cc && cc === wanted ? query.location.country ?? null : null,
+      // No category: the job's category is what was searched for, not a fact about this business.
+      category: null,
+      searchMeta: {
+        source: "open_knowledge",
+        query: r.query,
+        rank: r.rank ?? null,
+        title: r.title,
+        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(r.title.replace(/ /g, "_"))}`,
+        snippet: r.extract ?? null,
+        description: r.description,
+        instanceOf: r.instanceOf ?? [],
+        industries: r.industries ?? [],
+        countryEvidence: r.countryCodes.map((c) => `Wikidata country/HQ: ${c}`),
+        sourceCountries: r.countryCodes,
+      },
     };
   },
 };

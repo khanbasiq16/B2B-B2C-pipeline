@@ -506,7 +506,7 @@ export function NewCampaignModal({
                 scraperConfigId === SEARCH_CAPTURE
                   ? "Search Google in your own Chrome and capture result pages with the extension; websites are then crawled for contacts."
                   : scraperConfigId === LEAD_DATABASE
-                    ? "Pick leads in Lead Discovery → Leads Database and use Add to Campaign. Start skips scraping and goes to qualification."
+                    ? "Start runs Lead Discovery for this industry and location and adds qualified businesses with a usable email as they are found (live log in the campaign). Leads you add by hand from Leads Database are used instead."
                     : "Default follows the active scraper from Settings."
               }
               className="col-span-2"
@@ -517,7 +517,7 @@ export function NewCampaignModal({
                 value={scraperConfigId}
                 onChange={(e) => setScraperConfigId(e.target.value)}
               >
-                <option value={LEAD_DATABASE}>Lead Database — leads selected in Lead Discovery</option>
+                <option value={LEAD_DATABASE}>Lead Database — find leads with Lead Discovery (or use ones you picked)</option>
                 <option value={SEARCH_CAPTURE}>Google Search — Chrome extension + website crawler</option>
                 <option value="default">Default Scraper — {activeScraperName}</option>
                 {scrapers

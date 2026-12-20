@@ -5,7 +5,8 @@ import type { CountryCode } from "libphonenumber-js";
 import { extractPhones, normalizePhone } from "../extraction/phones";
 import { extractSocialProfiles, type SocialProfiles } from "../extraction/social";
 import { whatsappFromLink } from "../../whatsapp/phone";
-import { extractMetadata, type StructuredBusiness } from "../extraction/metadata";
+import { extractMetadata, jsonLdTypes, type StructuredBusiness } from "../extraction/metadata";
+import { postalAddressesIn } from "../../leadDatabase/classification/country";
 import { fetchPage, type FetchResult } from "./fetcher";
 import { assertUrlAllowed } from "../../../lib/safeFetch";
 import { visibleText } from "../extraction/visibleText";
@@ -64,7 +65,7 @@ export interface CrawlResult {
   finalUrl: string;
   domain: string | null;
   pages: CrawledPage[];
-  emails: { email: string; method: EmailExtractionMethod; sourcePage: string }[];
+  emails: { email: string; method: EmailExtractionMethod; sourcePage: string; pageTitle?: string | null }[];
   phones: { e164: string; original: string; method: string; sourcePage: string; country?: string | null; callingCode?: string }[];
   /** Canonical URLs declared by fetched pages (same site only). */
   canonicalUrls: string[];
@@ -84,6 +85,12 @@ export interface CrawlResult {
   externalLinks: { url: string; text: string; sourcePage: string }[];
   /** WhatsApp numbers the site itself links to (wa.me / api.whatsapp.com click-to-chat). */
   whatsapp: { e164: string; href: string; sourcePage: string }[];
+  /** Countries of every schema.org PostalAddress found (multi-location companies list several). */
+  structuredCountries?: string[];
+  /** Postal addresses written in page text (all pages, contact page included), with their country. */
+  postalAddresses?: { country: string; text: string; sourcePage: string }[];
+  /** Every JSON-LD @type seen (Hotel, GovernmentOrganization, RoofingContractor, …). */
+  schemaTypes?: string[];
 }
 
 const MAX_TEXT_SAMPLE = 20_000;
@@ -162,6 +169,9 @@ export async function crawlWebsite(startUrl: string, cfg: CrawlConfig, io: Crawl
     textSample: "",
     externalLinks: [],
     whatsapp: [],
+    structuredCountries: [],
+    postalAddresses: [],
+    schemaTypes: [],
   };
 
   let start: URL;
@@ -267,9 +277,16 @@ export async function crawlWebsite(startUrl: string, cfg: CrawlConfig, io: Crawl
       }
     }
 
+    const pageTitle = $("title").first().text().replace(/\s+/g, " ").trim().slice(0, 200) || null;
     for (const e of extractEmails($)) {
-      if (!emailMap.has(e.email)) emailMap.set(e.email, { ...e, sourcePage: res.url });
+      if (!emailMap.has(e.email)) emailMap.set(e.email, { ...e, sourcePage: res.url, pageTitle });
     }
+    // Country evidence from every page, the contact page included (that is where addresses usually are).
+    const pageText = visibleText($);
+    for (const a of postalAddressesIn(pageText, 5)) {
+      if (result.postalAddresses!.length < 10 && !result.postalAddresses!.some((p) => p.text === a.text)) result.postalAddresses!.push({ ...a, sourcePage: res.url });
+    }
+    for (const t of jsonLdTypes($)) if (!result.schemaTypes!.includes(t) && result.schemaTypes!.length < 30) result.schemaTypes!.push(t);
     // <link rel=canonical>: treat the canonical URL as already visited.
     const canonicalHref = $("link[rel='canonical']").attr("href");
     if (canonicalHref) {
@@ -297,7 +314,7 @@ export async function crawlWebsite(startUrl: string, cfg: CrawlConfig, io: Crawl
     if (next.depth === 0) homeMeta = meta;
     structured.push(...meta.structured);
     if (result.textSample.length < MAX_TEXT_SAMPLE && next.kind !== "contact" && next.kind !== "legal") {
-      const text = [meta.title, meta.metaDescription, visibleText($)].filter(Boolean).join(" \n ");
+      const text = [meta.title, meta.metaDescription, pageText].filter(Boolean).join(" \n ");
       result.textSample = `${result.textSample}${result.textSample ? " \n " : ""}${text}`.slice(0, MAX_TEXT_SAMPLE);
     }
     collectExternalLinks($, res.url, siteHost, result.externalLinks);
@@ -353,6 +370,7 @@ export async function crawlWebsite(startUrl: string, cfg: CrawlConfig, io: Crawl
   result.title = homeMeta?.title ?? null;
   result.description = homeMeta?.metaDescription ?? null;
   result.address = structured.find((s) => s.address)?.address ?? null;
+  result.structuredCountries = [...new Set(structured.map((s) => s.address?.country).filter((c): c is string => Boolean(c)))];
   result.industryHints = [...new Set(structured.flatMap((s) => s.types).filter((t) => !/^(Organization|LocalBusiness|Corporation|WebSite|WebPage)$/.test(t)))];
   return result;
 }

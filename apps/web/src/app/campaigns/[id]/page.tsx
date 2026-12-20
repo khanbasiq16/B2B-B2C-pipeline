@@ -23,6 +23,7 @@ import { LiveActivityPanel } from "@/components/activity/LiveActivityPanel";
 import { NewCampaignModal } from "@/components/campaigns/NewCampaignModal";
 import { CampaignRunHistory } from "@/components/campaigns/CampaignRunHistory";
 import { DiscoveryPanel } from "@/components/campaigns/DiscoveryPanel";
+import { CampaignDiscoveryPanel } from "@/components/campaigns/CampaignDiscoveryPanel";
 import { SendModeControl } from "@/components/campaigns/SendModeControl";
 import { RerunCampaignModal } from "@/components/campaigns/RerunCampaignModal";
 import { DashboardShell } from "@/components/layout/DashboardShell";
@@ -319,7 +320,12 @@ function CampaignDetail() {
                   </p>
                   <div className="mt-3 flex flex-wrap gap-2 text-xs text-ink-muted">
                     <span className="rounded-full border border-line bg-surface-raised px-2.5 py-1">
-                      Lead Source: {campaign.sourceProvider ?? "Default"} · {campaign.sourceScraper ?? "Active scraper"}
+                      Lead Source:{" "}
+                      {campaign.discoveryMode === "lead_database"
+                        ? "Lead Database · Lead Discovery"
+                        : campaign.discoveryMode === "search_capture"
+                          ? "Google Search · Chrome extension"
+                          : `${campaign.sourceProvider ?? "Default"} · ${campaign.sourceScraper ?? "Active scraper"}`}
                     </span>
                     <SendModeControl campaign={campaign} onChanged={load} />
                     {campaign.sourceActorId && (
@@ -495,6 +501,7 @@ function CampaignDetail() {
         <TabsContent value="overview">
           <div className="space-y-6">
             <PipelineMetrics stats={stats} />
+            {campaign?.discoveryMode === "lead_database" && <CampaignDiscoveryPanel campaignId={campaignId} onLeadsChanged={load} />}
             <LiveActivityPanel logs={logs} live={live} title="Recent Activity" />
           </div>
         </TabsContent>
@@ -517,6 +524,7 @@ function CampaignDetail() {
 
         <TabsContent value="activity">
           <div className="space-y-6">
+            {campaign?.discoveryMode === "lead_database" && <CampaignDiscoveryPanel campaignId={campaignId} onLeadsChanged={load} />}
             <LiveWorkingLeadCard activity={activeLead} live={live} roomy />
             <LiveActivityPanel logs={logs} live={live} />
           </div>

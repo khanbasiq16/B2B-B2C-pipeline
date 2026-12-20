@@ -25,6 +25,7 @@ export function queriesForJob(job: {
   locations: DiscoveryLocation[];
   requireWebsite: boolean;
   seedUrls?: string[];
+  options?: { qualification?: { businessTypes?: DiscoveryQuery["businessTypes"] } } | null;
 }, limit: number): DiscoveryQuery[] {
   const locations = job.locations.length > 0 ? job.locations : [{}];
   return locations.map((location) => ({
@@ -35,5 +36,6 @@ export function queriesForJob(job: {
     requireWebsite: job.requireWebsite,
     limit,
     seedUrls: job.seedUrls,
+    businessTypes: job.options?.qualification?.businessTypes ?? null,
   }));
 }

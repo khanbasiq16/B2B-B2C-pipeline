@@ -8,9 +8,10 @@ import {
   deleteLocalModel,
   isHeavyLocalModel,
   listLocalModels,
+  localModelFiles,
   pickFastLocalModel,
-  pullLocalModel,
 } from "../ai/localRuntime";
+import { cancelPull, dismissPull, getPull, listPulls, startPull } from "../ai/pullManager";
 import { env } from "../lib/env";
 import { logger } from "../lib/logger";
 
@@ -51,16 +52,37 @@ function friendlierPullError(model: string, error?: string): string {
   return message;
 }
 
+/**
+ * Where model files are stored. Inside the Ollama container they live in OLLAMA_MODELS_DIR; with docker compose
+ * that folder is a named volume, so on the host it is under Docker's volume directory (on Windows/macOS Docker
+ * Desktop that is inside Docker's VM — reachable from Windows Explorer through \\wsl.localhost).
+ */
+function storageInfo() {
+  const dir = env.OLLAMA_MODELS_DIR.replace(/\/+$/, "");
+  const volume = env.OLLAMA_MODELS_VOLUME || null;
+  const sub = dir.startsWith("/root/.ollama") ? dir.slice("/root/.ollama".length) : "/models";
+  return {
+    containerPath: dir,
+    blobsPath: `${dir}/blobs`,
+    manifestsPath: `${dir}/manifests`,
+    volume,
+    dockerVolumePath: volume ? `/var/lib/docker/volumes/${volume}/_data${sub}` : null,
+    windowsPath: volume ? `\\\\wsl.localhost\\docker-desktop\\mnt\\docker-desktop-disk\\data\\docker\\volumes\\${volume}\\_data${sub.replace(/\//g, "\\")}` : null,
+    hostPath: env.OLLAMA_MODELS_HOST_PATH || null,
+  };
+}
+
 /** GET /api/local/status — runtime health plus installed models. */
 localRouter.get("/status", async (_req, res) => {
   const row = await localConfig();
   const url = row?.baseUrl || defaultLocalBaseUrl();
   const health = await checkRuntime(url);
 
-  let models: Awaited<ReturnType<typeof listLocalModels>> = [];
+  let models: (Awaited<ReturnType<typeof listLocalModels>>[number] & { files?: Awaited<ReturnType<typeof localModelFiles>> })[] = [];
   if (health.reachable) {
     try {
       models = await listLocalModels(url);
+      models = await Promise.all(models.map(async (m) => ({ ...m, files: await localModelFiles(m.name, env.OLLAMA_MODELS_DIR, url) })));
     } catch (err) {
       log.warn({ err }, "runtime reachable but model listing failed");
     }
@@ -90,6 +112,7 @@ localRouter.get("/status", async (_req, res) => {
       timeoutMs: env.LOCAL_LLM_TIMEOUT_MS,
       maxConcurrency: env.LOCAL_LLM_MAX_CONCURRENCY,
     },
+    storage: storageInfo(),
   });
 });
 
@@ -107,35 +130,50 @@ localRouter.get("/models", async (_req, res) => {
 });
 
 /**
- * POST /api/local/models/pull — streams download progress as newline-delimited
- * JSON so the dashboard can show a real percentage instead of a spinner.
- * A pull is always explicit: nothing is downloaded automatically.
+ * POST /api/local/models/pull — starts a background download and returns at once (202).
+ * The download continues on the server even if the browser closes or its connection drops;
+ * progress and logs come from GET /api/local/pulls. Nothing is ever downloaded automatically.
  */
 localRouter.post("/models/pull", async (req, res) => {
   const model = String(req.body?.model ?? "").trim();
   if (!model) return res.status(400).json({ error: "A model name is required" });
-
-  res.setHeader("Content-Type", "application/x-ndjson");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("X-Accel-Buffering", "no");
-
-  const send = (payload: unknown) => {
-    res.write(`${JSON.stringify(payload)}\n`);
-    // Progress is useless if it arrives only at the end.
-    (res as unknown as { flush?: () => void }).flush?.();
-  };
-
+  if (!/^[a-z0-9][a-z0-9._\-/]*(:[a-z0-9._\-]+)?$/i.test(model) || model.length > 200) {
+    return res.status(400).json({ error: `"${model}" is not a valid model tag, e.g. "qwen2.5:1.5b" or "llama3.2:1b"` });
+  }
   log.info({ model }, "model pull requested");
-  const result = await pullLocalModel(model, await baseUrl(), (progress) =>
-    send({ type: "progress", ...progress })
-  );
+  const pull = startPull(model, await baseUrl());
+  res.status(202).json({ pull });
+});
 
-  send(
-    result.ok
-      ? { type: "done", ok: true, model }
-      : { type: "done", ok: false, code: "LOCAL_MODEL_PULL_FAILED", error: friendlierPullError(model, result.error) }
-  );
-  res.end();
+/** GET /api/local/pulls — running and recent downloads with progress and logs. */
+localRouter.get("/pulls", (_req, res) => {
+  res.json({ pulls: listPulls().map((p) => ({ ...p, error: p.error ? friendlierPullError(p.model, p.error) : null })) });
+});
+
+localRouter.get("/pulls/:id", (req, res) => {
+  const pull = getPull(req.params.id);
+  if (!pull) return res.status(404).json({ error: "not found" });
+  res.json({ pull });
+});
+
+/** POST /api/local/pulls/:id/cancel — stops a download (partial layers stay and are reused next time). */
+localRouter.post("/pulls/:id/cancel", (req, res) => {
+  const pull = cancelPull(req.params.id);
+  if (!pull) return res.status(404).json({ error: "not found" });
+  res.json({ pull });
+});
+
+/** POST /api/local/pulls/:id/retry — pulls the same model again (continues from what is on disk). */
+localRouter.post("/pulls/:id/retry", async (req, res) => {
+  const old = getPull(req.params.id);
+  if (!old) return res.status(404).json({ error: "not found" });
+  res.status(202).json({ pull: startPull(old.model, await baseUrl()) });
+});
+
+/** DELETE /api/local/pulls/:id — removes a finished download from the list. */
+localRouter.delete("/pulls/:id", (req, res) => {
+  if (!dismissPull(req.params.id)) return res.status(409).json({ error: "only finished downloads can be removed" });
+  res.status(204).end();
 });
 
 /**

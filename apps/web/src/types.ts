@@ -597,6 +597,8 @@ export interface LocalModel {
   quantization: string | null;
   family: string | null;
   modifiedAt: string | null;
+  /** Where its files are inside the runtime container. */
+  files?: { blobPath: string | null; manifestPath: string | null };
 }
 
 export interface LocalAIStatus {
@@ -617,6 +619,40 @@ export interface LocalAIStatus {
   };
   models: LocalModel[];
   limits: { timeoutMs: number; maxConcurrency: number };
+  /** Where the runtime keeps model files (inside its container, the Docker volume, and on the host). */
+  storage?: {
+    containerPath: string;
+    blobsPath: string;
+    manifestsPath: string;
+    volume: string | null;
+    dockerVolumePath: string | null;
+    windowsPath: string | null;
+    hostPath: string | null;
+  };
+}
+
+export type ModelPullState = "QUEUED" | "RUNNING" | "RETRYING" | "COMPLETED" | "FAILED" | "CANCELLED";
+
+/** A model download running on the server (Settings → Local AI). */
+export interface ModelPull {
+  id: string;
+  model: string;
+  state: ModelPullState;
+  phase: string;
+  completedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  bytesPerSecond: number | null;
+  etaSeconds: number | null;
+  layers: { digest: string; totalBytes: number; completedBytes: number }[];
+  attempt: number;
+  maxAttempts: number;
+  nextRetryAt: string | null;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  error: string | null;
+  logs: { at: string; level: "info" | "success" | "warning" | "error"; message: string }[];
 }
 
 export interface DiscoverySummary {
@@ -772,6 +808,9 @@ export interface BusinessLeadRow {
   whatsapp?: string | null;
   whatsappSource?: string | null;
   aiCategory?: string | null;
+  /** Rule-based classification label ("Roofing Supplier", "Government website"). */
+  businessLabel?: string | null;
+  businessCategory?: string | null;
   city: string | null;
   state: string | null;
   country: string | null;
@@ -844,6 +883,14 @@ export interface DiscoveryJobStats {
   irrelevant?: number;
   /** Found by following links from relevant sites. */
   viaLinks?: number;
+  /** Qualification statuses (distinct leads). */
+  qualified?: number;
+  partiallyEnriched?: number;
+  needsReview?: number;
+  contactMissing?: number;
+  crawlFailed?: number;
+  /** Rejected after classification plus rejected before crawling. */
+  rejected?: number;
 }
 
 export interface DiscoveryJob {

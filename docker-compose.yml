@@ -37,6 +37,9 @@ services:
       # Service name, not localhost: inside a container localhost is the
       # container itself. Used as the default base URL for a new Ollama config.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      # Shown on Settings → Local AI so you can find the model files (the named volume below).
+      OLLAMA_MODELS_VOLUME: ${COMPOSE_PROJECT_NAME:-b2b-leadgen-pipeline}_ollama_data
+      OLLAMA_MODELS_HOST_PATH: ${OLLAMA_MODELS_HOST_PATH:-}
     depends_on:
       - postgres
       - redis

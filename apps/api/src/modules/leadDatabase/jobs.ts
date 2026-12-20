@@ -7,7 +7,9 @@ import { logger } from "../../lib/logger";
 import { discoveryCrawlQueue, discoverySourceQueue } from "../../queues/queues";
 import { countryCodeFor, countryNameFor } from "./countries";
 import { logJobEvent } from "./jobEvents";
-import { expandQueries } from "./keyword/queryExpansion";
+import { webSearchQueries, knowledgeSearchQueries } from "./classification/queries";
+import { describeBusinessTypes } from "./classification/qualification";
+import { jobTaxonomy, settingsForJob } from "./classification/service";
 import { getAdapter } from "./sources/registry";
 
 const log = logger.child({ module: "leadDatabase:jobs" });
@@ -51,6 +53,14 @@ export const createJobSchema = z.object({
       discoverContactPages: z.boolean().optional(),
       aiClassification: z.boolean().optional(),
       customCrawler: z.boolean().optional(),
+      qualification: z
+        .object({
+          businessTypes: z.array(z.enum(["CONTRACTOR", "SUPPLIER", "MANUFACTURER", "RELATED"])).min(1).max(4).optional(),
+          minIndustryRelevance: z.number().int().min(0).max(100).optional(),
+          minBusinessTypeConfidence: z.number().int().min(0).max(100).optional(),
+          countryRequirement: z.enum(["CONFIRMED", "LIKELY"]).optional(),
+        })
+        .optional(),
     })
     .default({}),
   maxDepth: z.number().int().min(0).max(4).default(env.CRAWLER_MAX_DEPTH),
@@ -85,7 +95,7 @@ export async function enqueueCrawl(jobId: string, businessLeadId: string, delay 
   await discoveryCrawlQueue.add("crawl", { jobId, businessLeadId }, { jobId: `dcrawl-${businessLeadId}`, delay });
 }
 
-export async function createDiscoveryJob(raw: unknown, createdBy: string | null) {
+export async function createDiscoveryJob(raw: unknown, createdBy: string | null, link?: { campaignId: string; campaignRunId: string | null }) {
   const parsed = createJobSchema.safeParse(raw);
   if (!parsed.success) throw new JobError(400, parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
   const input = parsed.data;
@@ -136,23 +146,33 @@ export async function createDiscoveryJob(raw: unknown, createdBy: string | null)
       maxDepth: input.maxDepth,
       maxPagesPerDomain: input.maxPagesPerDomain,
       createdBy,
+      campaignId: link?.campaignId ?? null,
+      campaignRunId: link?.campaignRunId ?? null,
     })
     .returning();
   await db.insert(discoveryJobSources).values(sources.map((sourceId) => ({ jobId: job.id, sourceId })));
   await logJobEvent(job.id, "info", "job", `Job created: "${job.name}", target ${job.targetLeadCount} lead(s), sources: ${sources.join(", ")}`);
   for (const n of notes) await logJobEvent(job.id, "warning", "job", n);
   if (keywordSearch) {
+    const tax = jobTaxonomy(job);
+    const settings = settingsForJob(job);
+    await logJobEvent(
+      job.id,
+      "info",
+      "plan",
+      `Industry: ${tax.label}${tax.id.startsWith("generic:") ? " (built from your keywords)" : ""} · looking for ${describeBusinessTypes(settings.businessTypes, tax)} · qualify at industry relevance ≥ ${settings.minIndustryRelevance}, business type confidence ≥ ${settings.minBusinessTypeConfidence}; below ${settings.reviewFloor} is rejected`,
+      { taxonomy: tax.id, settings }
+    );
     for (const loc of locations.length ? locations : [{} as (typeof locations)[number]]) {
-      const plan = expandQueries({ keywords: input.keywords, category: input.category, industry: input.industry, countryCode: loc.countryCode, countryName: loc.country });
-      await logJobEvent(
-        job.id,
-        "info",
-        "plan",
-        `Generated ${plan.queries.length} search queries${loc.country ? ` for ${loc.country}` : ""}: ${plan.queries.map((q) => `"${q}"`).join(", ")}`,
-        { queries: plan.queries, terms: plan.terms, related: plan.related, businessTypes: plan.businessTypes }
-      );
+      const place = [loc.city, loc.state].filter(Boolean).join(", ") || null;
+      const base = { keywords: input.keywords, category: input.category, industry: input.industry, countryCode: loc.countryCode, countryName: loc.country, place, businessTypes: settings.businessTypes };
+      const web = webSearchQueries(base);
+      const wiki = knowledgeSearchQueries(base);
+      const where = [loc.city, loc.state, loc.country].filter(Boolean).join(", ");
+      if (sources.includes("brave_search")) await logJobEvent(job.id, "info", "plan", `Web search plan${where ? ` for ${where}` : ""}: ${web.map((q) => `"${q}"`).join(", ")}`, { queries: web });
+      if (sources.includes("open_knowledge")) await logJobEvent(job.id, "info", "plan", `Wikipedia search plan${where ? ` for ${where}` : ""}: ${wiki.map((q) => `"${q}"`).join(", ")}`, { queries: wiki });
     }
-    await logJobEvent(job.id, "info", "plan", job.minRelevance > 0 ? `Relevance filter on: businesses scoring below ${job.minRelevance}/100 are kept out of this job's leads` : "Relevance filter off");
+    await logJobEvent(job.id, "info", "plan", job.minRelevance > 0 ? "Qualification on: unrelated results are rejected before crawling, the rest are classified after crawling" : "Qualification filter off: every result is kept (still classified)");
   }
   for (const s of sources) await enqueueSource(job.id, s);
   log.info({ jobId: job.id, sources, target: job.targetLeadCount }, "discovery job created");
@@ -173,6 +193,12 @@ export async function jobStats(jobId: string) {
       duplicates: sql<number>`count(*) filter (where ${discoveryResults.outcome} in ('MERGED','FLAGGED'))::int`,
       discovered: sql<number>`count(distinct ${discoveryResults.businessLeadId})::int`,
       relevant: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${relevantResult(jobId)} and ${discoveryResults.relevance} is not null)::int`,
+      qualified: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'QUALIFIED')::int`,
+      partiallyEnriched: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'PARTIALLY_ENRICHED')::int`,
+      needsReview: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'NEEDS_REVIEW')::int`,
+      contactMissing: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'CONTACT_MISSING')::int`,
+      crawlFailed: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'CRAWL_FAILED')::int`,
+      rejected: sql<number>`(count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.leadStatus} = 'REJECTED') + count(*) filter (where ${discoveryResults.outcome} = 'SKIPPED' and ${discoveryResults.skipReason} is not null and ${discoveryResults.skipReason} not in ('no website', 'website is a directory/social site or invalid')))::int`,
       irrelevant: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where not ${relevantResult(jobId)})::int`,
       viaLinks: sql<number>`count(distinct ${discoveryResults.businessLeadId}) filter (where ${discoveryResults.sourceId} = 'link_graph')::int`,
     })
@@ -197,9 +223,14 @@ export async function jobStats(jobId: string) {
   return { ...r, ...l, errors: s.failedSources };
 }
 
-/** Results not filtered out by the job's relevance threshold (unscored results count until scored). */
+/**
+ * Results that are this job's leads: everything except REJECTED (undecided results count until decided).
+ * Results decided before lead statuses existed fall back to the old relevance threshold.
+ * A job whose filter is off (min relevance 0) keeps everything.
+ */
 export function relevantResult(jobId: string) {
-  return sql`(${discoveryResults.relevance} is null or ${discoveryResults.relevance} >= (select ${discoveryJobs.minRelevance} from ${discoveryJobs} where ${discoveryJobs.id} = ${jobId}))`;
+  const min = sql`(select ${discoveryJobs.minRelevance} from ${discoveryJobs} where ${discoveryJobs.id} = ${jobId})`;
+  return sql`(${min} = 0 or (case when ${discoveryResults.leadStatus} is not null then ${discoveryResults.leadStatus} <> 'REJECTED' else (${discoveryResults.relevance} is null or ${discoveryResults.relevance} >= ${min}) end))`;
 }
 
 export async function jobLeadCount(jobId: string): Promise<number> {
@@ -236,6 +267,7 @@ export async function maybeCompleteJob(jobId: string) {
     log.info({ jobId, status, stats }, "discovery job finished");
     const level = status === "FAILED" ? "error" : status === "COMPLETED" ? "success" : "warning";
     await logJobEvent(jobId, level, "job", `Job ${status.toLowerCase().replace(/_/g, " ")}: ${stats.discovered} lead(s), ${stats.emails} with email, ${stats.phones} with phone`, { status });
+    await notifyCampaign(jobId);
   }
 }
 
@@ -302,7 +334,18 @@ export async function cancelJob(id: string) {
     .set({ status: "SKIPPED", error: "job cancelled", completedAt: new Date() })
     .where(and(eq(discoveryJobSources.jobId, id), inArray(discoveryJobSources.status, ["PENDING", "RUNNING"])));
   await logJobEvent(id, "warning", "job", "Job cancelled");
+  await notifyCampaign(id);
   return job;
+}
+
+/** A finished/cancelled job lets the campaign it feeds (if any) move on. Loaded lazily: campaignDiscovery imports this module. */
+async function notifyCampaign(jobId: string) {
+  try {
+    const { onDiscoveryJobFinished } = await import("./campaignDiscovery");
+    await onDiscoveryJobFinished(jobId);
+  } catch (err) {
+    log.error({ err, jobId }, "could not notify the campaign of a finished discovery job");
+  }
 }
 
 /** Retries failed sources and failed website crawls of a job. */

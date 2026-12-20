@@ -939,6 +939,10 @@ export const businessContacts = pgTable(
     // Extracted ≠ deliverable: emails stay UNVERIFIED until checked.
     verificationStatus: text("verification_status").notNull().default("UNVERIFIED"),
     discoveredAt: timestamp("discovered_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Emails: GENERAL | SALES | SUPPORT | DEPARTMENT | PERSONAL | FREEMAIL | EXTERNAL (relation to the business). */
+    emailCategory: text("email_category"),
+    /** Why the contact belongs to the business: page title, addresses on that page, domain relation. */
+    evidence: jsonb("evidence").$type<Record<string, unknown>>(),
   },
   (t) => ({
     leadTypeValueUnique: uniqueIndex("business_contacts_lead_type_value_unique").on(t.leadId, t.type, t.normalized),
@@ -1036,6 +1040,13 @@ export interface DiscoveryJobOptions {
   aiClassification?: boolean;
   /** Set by the Custom Crawler page. */
   customCrawler?: boolean;
+  /** Lead qualification: wanted business types and thresholds (defaults in classification/qualification.ts). */
+  qualification?: {
+    businessTypes?: ("CONTRACTOR" | "SUPPLIER" | "MANUFACTURER" | "RELATED")[];
+    minIndustryRelevance?: number;
+    minBusinessTypeConfidence?: number;
+    countryRequirement?: "CONFIRMED" | "LIKELY";
+  };
 }
 
 export interface DiscoveryLocation {
@@ -1073,12 +1084,15 @@ export const discoveryJobs = pgTable(
     warnings: jsonb("warnings").$type<string[]>().notNull().default([]),
     error: text("error"),
     createdBy: text("created_by"),
+    /** Set when a Lead Database campaign started this job: its qualified leads are added to that campaign run. */
+    campaignId: text("campaign_id").references(() => campaigns.id, { onDelete: "set null" }),
+    campaignRunId: text("campaign_run_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     startedAt: timestamp("started_at", { withTimezone: true }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => ({ statusIdx: index("discovery_jobs_status_idx").on(t.status) })
+  (t) => ({ statusIdx: index("discovery_jobs_status_idx").on(t.status), campaignIdx: index("discovery_jobs_campaign_idx").on(t.campaignId) })
 );
 
 export const discoveryJobSources = pgTable(
@@ -1136,6 +1150,8 @@ export const businessLeads = pgTable(
     whatsappSource: text("whatsapp_source"),
     /** Optional AI classification of the business from its own site text. */
     aiClassification: jsonb("ai_classification").$type<Record<string, unknown>>(),
+    /** Rule-based industry/business-type classification from the last qualification (see classification/). */
+    classification: jsonb("classification").$type<Record<string, unknown>>(),
     siteText: text("site_text"),
     contactPageUrl: text("contact_page_url"),
     aboutPageUrl: text("about_page_url"),
@@ -1189,9 +1205,25 @@ export const discoveryResults = pgTable(
     /** Relevance to this job's keywords/country/business type, 0-100 (null = not scored yet). */
     relevance: integer("relevance"),
     relevanceReasons: jsonb("relevance_reasons").$type<string[]>(),
+    /** QUALIFIED | REJECTED | NEEDS_REVIEW | PARTIALLY_ENRICHED | CONTACT_MISSING | CRAWL_FAILED (null = not decided yet). */
+    leadStatus: text("lead_status"),
+    /** CONTRACTOR | SUPPLIER | MANUFACTURER | RELATED | UNRELATED. */
+    businessCategory: text("business_category"),
+    /** "Roofing Supplier", "Government website". */
+    businessLabel: text("business_label"),
+    industry: text("industry"),
+    businessTypeConfidence: integer("business_type_confidence"),
+    /** CONFIRMED | LIKELY | UNKNOWN | MISMATCH. */
+    countryStatus: text("country_status"),
+    countryConfidence: integer("country_confidence"),
+    contactQuality: integer("contact_quality"),
+    sourceReliability: integer("source_reliability"),
+    /** Full decision: scores, evidence, reasons. */
+    qualification: jsonb("qualification").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => ({
+    jobStatusIdx: index("discovery_results_job_status_idx").on(t.jobId, t.leadStatus),
     jobSourceExtUnique: uniqueIndex("discovery_results_job_source_ext_unique").on(t.jobId, t.sourceId, t.externalId),
     leadIdx: index("discovery_results_lead_idx").on(t.businessLeadId),
     jobIdx: index("discovery_results_job_idx").on(t.jobId),

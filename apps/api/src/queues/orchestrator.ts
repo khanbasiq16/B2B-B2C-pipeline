@@ -3,6 +3,7 @@ import { db } from "../db/client";
 import { campaignScraperRuns, campaigns, leads, outreachMessages } from "../db/schema";
 import { logger } from "../lib/logger";
 import { recordLeadEvent } from "../services/leadEvents";
+import { campaignDiscoveryActive, setCampaignDiscovery, startCampaignDiscovery } from "../modules/leadDatabase/campaignDiscovery";
 import {
   createCampaignRun,
   ensureCampaignRun,
@@ -243,6 +244,8 @@ export async function maybeAdvanceCampaign(campaignId: string) {
   const campaignRunId = campaign.currentCampaignRunId ?? (await getCurrentCampaignRunId(campaignId));
 
   if (campaign.status === "ENRICHING" && isManualDiscovery(campaign.discoveryMode)) {
+    // A Lead Discovery job is still filling this run: wait for it (it calls back when it finishes).
+    if (campaign.discoveryMode === "lead_database" && (await campaignDiscoveryActive(campaignId, campaignRunId))) return;
     const remaining = await countLeads(campaignId, campaignRunId, eq(leads.scrapeStatus, "PENDING"));
     if (remaining === 0) {
       await db.update(campaigns).set({ status: "QUALIFYING", updatedAt: new Date() }).where(eq(campaigns.id, campaignId));
@@ -360,6 +363,12 @@ export async function startCampaign(campaignId: string) {
   } else {
     // resuming from PAUSED without knowing which stage: infer from data
     await inferAndSetStage(campaignId);
+    await setCampaignDiscovery(campaignId, "resume");
+  }
+  // Lead Database campaign with no hand-picked leads: find them with Lead Discovery first.
+  if (nextStatus === "ENRICHING" && campaign.discoveryMode === "lead_database") {
+    const fresh = await getCampaign(campaignId);
+    if (fresh) await startCampaignDiscovery(fresh, run.id);
   }
   await enqueueCurrentStage(campaignId, run.id);
 }
@@ -418,6 +427,7 @@ export async function pauseCampaign(campaignId: string) {
     .set({ status: "PAUSED", updatedAt: new Date() })
     .where(eq(campaigns.id, campaignId));
   await markRunStatus(campaign.currentCampaignRunId, "PAUSED");
+  await setCampaignDiscovery(campaignId, "pause");
   await recordLeadEvent({ campaignId, campaignRunId: campaign.currentCampaignRunId, status: "Searching", message: "Campaign paused" });
 }
 
@@ -426,6 +436,7 @@ export async function pauseCampaign(campaignId: string) {
  * "Resume" dashboard button the same code path. */
 export async function resumeCampaign(campaignId: string) {
   await inferAndSetStage(campaignId);
+  await setCampaignDiscovery(campaignId, "resume");
   const runId = await getCurrentCampaignRunId(campaignId);
   const campaign = await getCampaign(campaignId);
   if (campaign) await markRunStatus(runId, campaign.status);
@@ -438,6 +449,7 @@ export async function stopCampaign(campaignId: string) {
     .update(campaigns)
     .set({ status: "FAILED", lastError: "Stopped by user", updatedAt: new Date() })
     .where(eq(campaigns.id, campaignId));
+  await setCampaignDiscovery(campaignId, "cancel");
   await syncCampaignRunStats(campaign?.currentCampaignRunId);
   await markRunStatus(campaign?.currentCampaignRunId, "FAILED", { lastError: "Stopped by user" } as any);
   await recordLeadEvent({ campaignId, campaignRunId: campaign?.currentCampaignRunId, status: "Error", message: "Campaign stopped by user" });

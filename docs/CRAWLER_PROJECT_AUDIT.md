@@ -267,3 +267,71 @@ Code was compared with the docs. Findings, most severe first; all were fixed unl
 | API and worker are separate processes; sockets must live in one place | Sockets in the worker, Redis lock per number, pub/sub signals + 30 s reconcile, per-account BullMQ send queues started only on the worker holding the socket |
 | Webhook routes received parsed JSON only | `/webhooks/whatsapp` skips the JSON parser so the HMAC signature is verified on the raw body |
 | Group JIDs parsed as phone numbers (found by a test) | Only `s.whatsapp.net` / `c.us` JIDs map to numbers |
+
+# Fifth audit (2026-12-19) — irrelevant leads in the "Roofing Contractors" job
+
+Job `ndt1kzzplr4vohu6mqzmlve2` (keywords: roofing contractor, roofer, roof repair, roof replacement,
+commercial roofing, residential roofing; category "Roofing Contractors"; industry "Home Services";
+Arkansas, US; sources: Wikipedia + Wikidata, our index) qualified ucfknights.com, mlssoccer.com,
+virginia.gov, indy.gov, seattle.gov, coachusa.com, target.com, redroof.com, newellbrands.com and others.
+Traced end to end; root causes, in order of impact:
+
+1. **Search phrasing.** Wikipedia full-text search for "roofer in USA" / "roof repair in USA" returns
+   articles that merely mention the words: live check — "roofer in USA" → Heritage USA, Texas, Virginia,
+   Washington D.C., "The Beatles' rooftop concert", Green roof, T-Mobile US. Stadium articles mention
+   their roofs, hotel chains are named "Roof". The state (Arkansas) was never put into any query.
+2. **The job's category was copied onto every result.** `openKnowledge.normalize` (and Brave, URL list)
+   set `category = job.category`, so every result's name/description text contained "Roofing
+   Contractors": the keyword "roofing" was "found" in every lead and "contractor" counted as a
+   business-type signal everywhere. This is why uncrawled hotels and cities scored 50.
+3. **Generic words were product terms.** "roofing contractor, roof repair, roof replacement, commercial
+   roofing, residential roofing" expanded to terms {roofing, roofer, roof, repair, replacement,
+   commercial, residential}; any site with "commercial", "residential", "repair" covered 3–5 of 7.
+4. **Business-type vocabulary was generic.** contractor = licensed, insured, estimate, installation,
+   repair; services = service, appointment, book, quote — present on every city, stadium and retail site.
+5. **Country = any US phone.** One +1 number gave the full 20 points; Brave stamped the searched country,
+   city and state on each result.
+6. **One blended score.** keyword 40 + type 20 + country 20 + content 10 + contact 10, threshold 40:
+   type + country + contact alone (50) passed, so seattle.gov scored 90 and Red Roof Inn 50.
+7. **Email extraction** kept every address on staff directories (ucfknights.com/staff-directory: 238
+   personal addresses, mostly on athletics.ucf.edu); no notion of the business's own domain.
+
+Fix (classification/): industry taxonomy with false friends and per-type evidence; unrelated-kind
+detector (government, education, sports, hospitality, transport, automotive, retail, …); separate
+industry relevance and business-type confidence; evidence-based country status; email assessment;
+statuses QUALIFIED / PARTIALLY_ENRICHED / CONTACT_MISSING / CRAWL_FAILED / NEEDS_REVIEW / REJECTED;
+search metadata kept per result; pre-crawl rejection with reasons; company-article Wikipedia search.
+Regression tests: `test/leadDatabase/leadQualification.test.ts` with the real metadata in
+`test/fixtures/roofingRegression.json`. Evaluation results: see below.
+
+#### Evaluation results (2026-12-19)
+
+**1. Offline set (60 real leads from job `ndt1kzzplr4vohu6mqzmlve2`, hand-labelled: 14 relevant, 43 irrelevant, 3 ambiguous excluded).**
+Tuned on this same set, so these numbers are optimistic.
+
+| Mode | TP | FP | FN | TN | Precision | Recall | Type correct |
+|---|---|---|---|---|---|---|---|
+| With website text | 14 | 0 | 0 | 43 | 1.00 | 1.00 | 12/14 |
+| Search metadata only (pre-crawl) | 11 | 0 | 3 | 43 | 1.00 | 0.79 | 12/14 |
+
+**2. The original job re-checked (`POST /jobs/:id/requalify`).** Old: seattle.gov 90, coachusa 80, ucfknights 75, virginia.gov 70,
+target 65, redroof 50 — all "relevant" at threshold 40. Now: all 9 named negatives REJECTED; ABC Supply CONTACT_MISSING,
+QXO/becn, Owens Corning, CertainTeed, Johns Manville, Carlisle PARTIALLY_ENRICHED, GAF CRAWL_FAILED, CentiMark NEEDS_REVIEW (country unknown).
+Totals: REJECTED 43, NEEDS_REVIEW 7, QUALIFIED 1, PARTIALLY_ENRICHED 6, CONTACT_MISSING 2, CRAWL_FAILED 1.
+
+**3. Fresh controlled live job `utudjciaqiuiryzfrx1lmf6t`** (same keywords, US/Arkansas, open_knowledge + local_index, default types).
+Not used for tuning except one fix found in it (an oil refiner described as "Oil company" was labelled shingle manufacturer; fixed and re-checked).
+
+- 80 candidates rejected **before crawling**. 7 of the 9 named negatives were rejected this way: seattle.gov, virginia.gov, indy.gov, ucfknights, mlssoccer, target, redroof.
+  coachusa and newellbrands were rejected after classification. Result: 0 of the 9 were kept.
+- Accepted (QUALIFIED / PARTIALLY_ENRICHED / CONTACT_MISSING / CRAWL_FAILED) = 10. Nine are clearly roofing-industry: ABC Supply, QXO, Carlisle, CertainTeed, GAF, Johns Manville, Ludowici,
+  Owens Corning, Standard Industries. One is borderline: Crane Group, a materials group whose site mentions roofing.
+  **Precision is 0.90 strict and 1.00 lenient.**
+- Review queue = 11. One is clearly irrelevant: pimlicoplumbers (no description, crawl failed). The other 10 are roofing or building-material businesses with an unconfirmed country or type.
+  Several of them are non-US: BMI, AHI and Tarmac.
+- Recall against the 8 named positives (ABC, Owens Corning, GAF, CentiMark, CertainTeed, JM, QXO, Carlisle): **accepted 7/8 = 0.875** (CentiMark is in review), **kept 8/8 = 1.00**.
+- Non-US roofing companies with an HQ outside the US were rejected as country MISMATCH: Braas Monier, Roeslein, Brickworks, Holcim.
+- Logs: 129 CLASSIFY and 211 QUALIFY events, plus 80 "REJECTED before crawl" events, each with its reason.
+
+**Limitations.** No real local roofing contractors (the target audience) come back from Wikipedia. It only knows large manufacturers and distributors.
+Finding contractors needs a configured web search provider (Brave key), the Google capture extension, Overpass/OSM, or a seed URL list.

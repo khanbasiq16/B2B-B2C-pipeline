@@ -60,6 +60,11 @@ describe("OpenStreetMap / Overpass adapter", () => {
     expect(ql).toContain('["contact:website"]');
     expect(ql).toMatch(/out center tags 40;$/);
     expect(() => buildOverpassQuery(q({ location: {} }), 10)).toThrow(SourceError);
+    // A state is pinned by its ISO 3166-2 prefix instead of intersecting the (huge) country area.
+    const state = buildOverpassQuery(q({ category: "Roofing Contractors", location: { countryCode: "US", state: "Alabama" } }), 60);
+    expect(state).toContain('area["name"="Alabama"]["boundary"="administrative"]["ISO3166-2"~"^US-"]->.state;');
+    expect(state).not.toContain("area.country");
+    expect(state).toContain('nwr["craft"="roofer"]["name"]["website"](area.state);');
   });
 
   it("normalizes OSM elements using only tags that are present", () => {

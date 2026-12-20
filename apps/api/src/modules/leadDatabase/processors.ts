@@ -8,7 +8,9 @@ import { enrichBusinessLead, SiteSlowDownError, type EnrichOptions } from "./enr
 import { ingestBusiness } from "./ingest";
 import { logJobEvent } from "./jobEvents";
 import { applyRelevance, expandFromLinks, LINK_GRAPH_SOURCE } from "./keyword/jobRelevance";
-import { precheckCandidate, relevanceProfile } from "./keyword/relevance";
+import { isDirectoryDomain } from "../discovery/search/directories";
+import { normalizeDomain } from "../../lib/cleaning";
+import { prequalifyCandidate } from "./classification/service";
 import { activeJobsForLead, addJobWarning, enqueueCrawl, getJob, jobLeadCount, maybeCompleteJob } from "./jobs";
 import { queriesForJob } from "./sources/queryBuilder";
 import { getAdapter, recordSourceError, recordSourceSuccess } from "./sources/registry";
@@ -53,7 +55,21 @@ async function crawlSummary(businessLeadId: string) {
 }
 
 /** Sources whose results are matched by keyword, not located by the source. */
-const KEYWORD_SOURCES = new Set(["open_knowledge", "local_index", LINK_GRAPH_SOURCE]);
+const KEYWORD_SOURCES = new Set(["open_knowledge", "local_index", "brave_search", LINK_GRAPH_SOURCE]);
+
+/**
+ * Cheap checks before a search result is stored and crawled: directories,
+ * news sites, and businesses whose search metadata already shows they are
+ * unrelated (a city, a stadium, a hotel chain). Uncertain results are crawled.
+ */
+function preCheck(job: NonNullable<Awaited<ReturnType<typeof getJob>>>, nb: Parameters<typeof prequalifyCandidate>[1]): { reject: string | null; summary: string | null } {
+  const domain = nb.website ? normalizeDomain(nb.website) : null;
+  if (!domain) return { reject: job.requireWebsite ? "no website" : null, summary: null };
+  if (isDirectoryDomain(domain)) return { reject: "directory, marketplace or social site", summary: null };
+  if (/(news|times|post|herald|tribune|journal|magazine|blog|wiki|gazette|review)s?\./i.test(`${domain}.`)) return { reject: "news or reference site", summary: null };
+  const p = prequalifyCandidate(job, nb, domain);
+  return { reject: p.reject, summary: p.summary };
+}
 
 interface SourceCursor {
   q: number;
@@ -99,7 +115,6 @@ export async function processSourceJob(jobId: string, sourceId: string, ctxOverr
   const queries = queriesForJob(job, Math.min(target, 500));
   let cursor: SourceCursor = (js.cursor as SourceCursor | null) ?? { q: 0, page: null };
   let failedQueries = 0;
-  const profile = relevanceProfile(job);
 
   while (cursor.q < queries.length) {
     job = await getJob(jobId);
@@ -130,16 +145,19 @@ export async function processSourceJob(jobId: string, sourceId: string, ctxOverr
     for (const raw of page.records) {
       const nb = entry.adapter.normalize(raw, queries[cursor.q]);
       if (!nb) continue;
+      const check = job.minRelevance > 0 ? preCheck(job, nb) : { reject: null, summary: null };
       const r = await ingestBusiness(jobId, sourceId, nb, {
         requireWebsite: job.requireWebsite,
         // A keyword search's location is a filter, not a fact about each result: never stamp it on the lead.
         defaultCountry: KEYWORD_SOURCES.has(sourceId) ? null : queries[cursor.q].location.countryCode ?? null,
         recrawlDays: env.DISCOVERY_RECRAWL_DAYS,
-        rejectReason: job.minRelevance > 0 ? precheckCandidate(profile, { domain: nb.website ? hostOf(nb.website) : null, countryCode: nb.countryCode }) : null,
+        rejectReason: check.reject,
       });
       found++;
       const who = nb.website ? `${nb.companyName} (${hostOf(nb.website)})` : nb.companyName;
-      if (r.outcome === "CREATED") await logJobEvent(jobId, "success", "lead", `New lead: ${who}`, { leadId: r.businessLeadId });
+      const via = nb.searchMeta ? ` — found via "${nb.searchMeta.query}"${nb.searchMeta.rank ? ` (#${nb.searchMeta.rank})` : ""}` : "";
+      if (r.outcome === "SKIPPED" && check.reject) await logJobEvent(jobId, "info", "qualify", `REJECTED before crawl: ${who} — ${check.reject}`, { sourceId, reason: check.reject });
+      else if (r.outcome === "CREATED") await logJobEvent(jobId, "success", "lead", `New lead: ${who}${via}${check.summary ? ` · ${check.summary.split(": ").slice(1).join(": ")}` : ""}`, { leadId: r.businessLeadId });
       else if (r.outcome === "MERGED") await logJobEvent(jobId, "info", "lead", `Already known, merged: ${who}`, { leadId: r.businessLeadId });
       else if (r.outcome === "FLAGGED") await logJobEvent(jobId, "warning", "lead", `Possible duplicate flagged for review: ${who}`, { leadId: r.businessLeadId });
       else await logJobEvent(jobId, "info", "lead", `Skipped ${who}: ${r.skipReason ?? "filtered"}`);
@@ -206,7 +224,7 @@ export async function processCrawlJob(jobId: string, businessLeadId: string, opt
     const j = id === jobId ? job : await getJob(id);
     if (!j) continue;
     const rel = await applyRelevance(j, businessLeadId);
-    if (rel && result === "CRAWLED") await expandFromLinks(j, businessLeadId, rel.score, (website, name, sourcePage, rejectReason) => ingestLink(j, website, name, sourcePage, rejectReason));
+    if (rel && result === "CRAWLED") await expandFromLinks(j, businessLeadId, rel, (website, name, sourcePage, rejectReason) => ingestLink(j, website, name, sourcePage, rejectReason));
   }
   for (const id of new Set([jobId, ...(await activeJobsForLead(businessLeadId))])) await maybeCompleteJob(id);
 }

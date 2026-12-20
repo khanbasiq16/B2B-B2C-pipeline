@@ -34,6 +34,24 @@ interface LocationRow {
 }
 
 
+type BusinessType = "CONTRACTOR" | "SUPPLIER" | "MANUFACTURER" | "RELATED";
+type TypePreset = "ALL" | "CONTRACTORS" | "CONTRACTORS_SUPPLIERS" | "SUPPLIERS_MANUFACTURERS" | "ALL_RELATED";
+/** Which kinds of business inside the industry count as leads. */
+const TYPE_PRESETS: Record<TypePreset, { label: string; types: BusinessType[] }> = {
+  ALL: { label: "All businesses in the industry", types: ["CONTRACTOR", "SUPPLIER", "MANUFACTURER"] },
+  CONTRACTORS: { label: "Contractors / service providers only", types: ["CONTRACTOR"] },
+  CONTRACTORS_SUPPLIERS: { label: "Contractors + suppliers", types: ["CONTRACTOR", "SUPPLIER"] },
+  SUPPLIERS_MANUFACTURERS: { label: "Suppliers + manufacturers", types: ["SUPPLIER", "MANUFACTURER"] },
+  ALL_RELATED: { label: "All, incl. associations, software, consultants", types: ["CONTRACTOR", "SUPPLIER", "MANUFACTURER", "RELATED"] },
+};
+interface SearchPlan {
+  queries: string[];
+  knowledgeQueries?: string[];
+  industry?: string;
+  industryKnown?: boolean;
+  categoryLabels?: Record<BusinessType, string>;
+}
+
 type ExtractKey = "extractEmails" | "extractPhones" | "extractBusinessInfo" | "extractSocial" | "discoverContactPages" | "aiClassification";
 const EXTRACT_OPTIONS: { key: ExtractKey; label: string; hint: string }[] = [
   { key: "extractEmails", label: "Extract emails", hint: "Only addresses published on the site; validated, never guessed." },
@@ -62,7 +80,10 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
   const [requireWebsite, setRequireWebsite] = useState(true);
   const [minRelevance, setMinRelevance] = useState(40);
   const [expandLinks, setExpandLinks] = useState(true);
-  const [plan, setPlan] = useState<{ queries: string[]; terms: string[]; related: string[]; businessTypes: string[] } | null>(null);
+  const [plan, setPlan] = useState<SearchPlan | null>(null);
+  const [typePreset, setTypePreset] = useState<TypePreset>("ALL");
+  const [minIndustry, setMinIndustry] = useState(60);
+  const [strictCountry, setStrictCountry] = useState(false);
   const [name, setName] = useState("");
   const [extract, setExtract] = useState<Record<ExtractKey, boolean>>({
     extractEmails: true,
@@ -109,15 +130,25 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
 
   // Search plan preview: the queries the engine will generate (same code as the job).
   const firstCountry = locations.find((l) => l.countryCode)?.countryCode ?? "";
-  const planKey = JSON.stringify([keywords, keywordDraft, category, industry, firstCountry]);
+  const firstLoc = locations.find((l) => l.countryCode) ?? locations[0];
+  const planKey = JSON.stringify([keywords, keywordDraft, category, industry, firstCountry, firstLoc?.state, firstLoc?.city, typePreset]);
   useEffect(() => {
     const kw = [...keywords, ...keywordDraft.split(",").map((k) => k.trim()).filter(Boolean)];
     if (kw.length === 0 && !category.trim() && !industry.trim()) return setPlan(null);
     const t = setTimeout(() => {
       const country = firstCountry ? new Intl.DisplayNames(["en"], { type: "region" }).of(firstCountry) : null;
-      apiFetch<{ queries: string[]; terms: string[]; related: string[]; businessTypes: string[] }>("/api/lead-database/preview-queries", {
+      apiFetch<SearchPlan>("/api/lead-database/preview-queries", {
         method: "POST",
-        body: JSON.stringify({ keywords: kw, category: category.trim() || null, industry: industry.trim() || null, countryCode: firstCountry || null, country }),
+        body: JSON.stringify({
+          keywords: kw,
+          category: category.trim() || null,
+          industry: industry.trim() || null,
+          countryCode: firstCountry || null,
+          country,
+          state: firstLoc?.state.trim() || null,
+          city: firstLoc?.city.trim() || null,
+          businessTypes: TYPE_PRESETS[typePreset].types,
+        }),
       })
         .then(setPlan)
         .catch(() => setPlan(null));
@@ -160,7 +191,10 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
         expandLinks,
         maxDepth: depth,
         maxPagesPerDomain: maxPages,
-        options: custom ? { ...extract, customCrawler: true } : {},
+        options: {
+          ...(custom ? { ...extract, customCrawler: true } : {}),
+          qualification: { businessTypes: TYPE_PRESETS[typePreset].types, minIndustryRelevance: minIndustry, countryRequirement: strictCountry ? "CONFIRMED" : "LIKELY" },
+        },
       };
       const { job } = await apiFetch<{ job: DiscoveryJob }>("/api/lead-database/jobs", { method: "POST", body: JSON.stringify(body) });
       router.push(`/discovery/jobs/${job.id}`);
@@ -356,18 +390,30 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
             <Card>
               <CardHeader>
                 <CardTitle>Search plan</CardTitle>
-                <span className="text-sm text-ink-subtle">Generated from your keywords; every source searches these phrasings.</span>
+                <span className="text-sm text-ink-subtle">
+                  Industry: <span className="text-ink-muted">{plan.industry ?? "—"}</span>
+                  {plan.industryKnown === false && " (built from your keywords)"}
+                </span>
               </CardHeader>
               <CardBody className="space-y-3">
+                <p className="text-sm font-medium text-ink">Web search</p>
                 <ol className="list-decimal space-y-1 pl-5 text-md text-ink">
                   {plan.queries.map((q) => (
                     <li key={q}>{q}</li>
                   ))}
                 </ol>
+                {plan.knowledgeQueries && plan.knowledgeQueries.length > 0 && (
+                  <>
+                    <p className="text-sm font-medium text-ink">Wikipedia + Wikidata (company articles)</p>
+                    <ol className="list-decimal space-y-1 pl-5 text-sm text-ink-muted">
+                      {plan.knowledgeQueries.slice(0, 6).map((q) => (
+                        <li key={q}>{q}</li>
+                      ))}
+                    </ol>
+                  </>
+                )}
                 <p className="text-sm text-ink-subtle">
-                  Relevance checks for: <span className="text-ink-muted">{plan.terms.join(", ") || "—"}</span>
-                  {plan.related.length > 0 && <> · related: <span className="text-ink-muted">{plan.related.join(", ")}</span></>}
-                  {plan.businessTypes.length > 0 && <> · business type: <span className="text-ink-muted">{plan.businessTypes.join(", ")}</span></>}
+                  Every result is classified (industry, business type, country) before it counts as a lead; cities, universities, sports, hotels and retail chains are rejected with a reason.
                 </p>
               </CardBody>
             </Card>
@@ -415,6 +461,38 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
 
           <Card>
             <CardHeader>
+              <CardTitle>Qualification</CardTitle>
+            </CardHeader>
+            <CardBody className="space-y-3">
+              <Field label="Business types" htmlFor="d-types" hint={plan?.categoryLabels ? TYPE_PRESETS[typePreset].types.map((t) => plan.categoryLabels![t]).join(", ") : undefined}>
+                <select id="d-types" className="h-9 w-full rounded-md border border-line bg-surface px-3 text-md text-ink" value={typePreset} onChange={(e) => setTypePreset(e.target.value as TypePreset)}>
+                  {(Object.keys(TYPE_PRESETS) as TypePreset[]).map((k) => (
+                    <option key={k} value={k}>
+                      {TYPE_PRESETS[k].label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Qualify at relevance" htmlFor="d-ind" hint="industry, 0–100">
+                  <Input id="d-ind" type="number" min={0} max={100} value={minIndustry} onChange={(e) => setMinIndustry(Number(e.target.value))} />
+                </Field>
+                <Field label="Reject below" htmlFor="d-rel" hint="0 = filter off">
+                  <Input id="d-rel" type="number" min={0} max={100} value={minRelevance} onChange={(e) => setMinRelevance(Number(e.target.value))} />
+                </Field>
+              </div>
+              <label className="flex items-start gap-2 text-md text-ink">
+                <input type="checkbox" className="mt-1" checked={strictCountry} onChange={(e) => setStrictCountry(e.target.checked)} />
+                <span>
+                  Require a confirmed country
+                  <span className="block text-sm text-ink-subtle">Company address or HQ. Off: a matching phone or country domain is enough; unknown always goes to review.</span>
+                </span>
+              </label>
+            </CardBody>
+          </Card>
+
+          <Card>
+            <CardHeader>
               <CardTitle>Limits</CardTitle>
             </CardHeader>
             <CardBody className="grid grid-cols-2 gap-3">
@@ -430,9 +508,6 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
               <Field label="Max pages / site" htmlFor="d-pages">
                 <Input id="d-pages" type="number" min={1} max={30} value={maxPages} onChange={(e) => setMaxPages(Number(e.target.value))} />
               </Field>
-              <Field label="Min relevance" htmlFor="d-rel" hint="0 = off">
-                <Input id="d-rel" type="number" min={0} max={100} value={minRelevance} onChange={(e) => setMinRelevance(Number(e.target.value))} />
-              </Field>
               <label className="col-span-2 flex items-center gap-2 text-md text-ink">
                 <input type="checkbox" checked={requireWebsite} onChange={(e) => setRequireWebsite(e.target.checked)} />
                 Only businesses with a website
@@ -441,7 +516,7 @@ export function DiscoveryForm({ custom = false }: { custom?: boolean }) {
                 <input type="checkbox" className="mt-1" checked={expandLinks} onChange={(e) => setExpandLinks(e.target.checked)} />
                 <span>
                   Follow links to related businesses
-                  <span className="block text-sm text-ink-subtle">From relevant sites, one hop, only links that mention your product.</span>
+                  <span className="block text-sm text-ink-subtle">From qualified sites, one hop, only links that mention your industry.</span>
                 </span>
               </label>
             </CardBody>

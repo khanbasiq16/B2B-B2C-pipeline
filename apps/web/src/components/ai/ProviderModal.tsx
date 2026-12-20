@@ -13,6 +13,24 @@ import type { AIProviderConfig, AIProviderName, AITestResponse } from "@/types";
 
 const CUSTOM = "__custom__";
 
+/** One row of GET /api/ai/models (the model registry) — only the fields this dialog needs. */
+type RegistryModel = { provider: string; providerModelId: string; enabled?: boolean };
+
+/** Model ids for one provider from the registry, enabled ones first; tolerates plain strings too. */
+function modelIdsFor(rows: unknown[], provider: string): string[] {
+  const ids = rows
+    .map((r) =>
+      typeof r === "string"
+        ? { id: r, enabled: true }
+        : r && typeof r === "object" && (r as RegistryModel).provider === provider
+          ? { id: String((r as RegistryModel).providerModelId ?? ""), enabled: Boolean((r as RegistryModel).enabled) }
+          : null
+    )
+    .filter((x): x is { id: string; enabled: boolean } => Boolean(x?.id));
+  ids.sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.id.localeCompare(b.id));
+  return [...new Set(ids.map((x) => x.id))];
+}
+
 export function ProviderModal({
   open,
   onOpenChange,
@@ -40,7 +58,10 @@ export function ProviderModal({
   const [error, setError] = useState<string | null>(null);
 
   const isOllama = provider === "OLLAMA";
-  const effectiveModel = model === CUSTOM ? customModel.trim() : model;
+  const usingCustom = model === CUSTOM || !models.includes(model);
+  const effectiveModel = usingCustom ? customModel.trim() || (model === CUSTOM ? "" : model) : model;
+  /** Saved config for the provider currently selected — needed to refresh its model list from the provider. */
+  const savedId = config?.id && config.provider === provider ? config.id : null;
 
   useEffect(() => {
     if (!open) return;
@@ -74,12 +95,17 @@ export function ProviderModal({
         .catch(() => setModels([]));
       return;
     }
-    // Curated list follows the selected provider; no key needed.
-    apiFetch<{ models: string[]; default: string }>(`/api/ai/models?provider=${provider}`)
+    // Models already discovered for this provider (Settings → Models registry).
+    apiFetch<{ models: unknown[] }>("/api/ai/models")
       .then((data) => {
-        setModels(data.models);
+        const names = modelIdsFor(Array.isArray(data?.models) ? data.models : [], provider);
+        setModels(names);
         setModel((current) =>
-          current && (data.models.includes(current) || current === CUSTOM) ? current : config?.provider === provider ? config.model : data.default
+          current && (names.includes(current) || current === CUSTOM)
+            ? current
+            : config?.provider === provider && config.model
+              ? config.model
+              : (names[0] ?? CUSTOM)
         );
       })
       .catch(() => setModels([]));
@@ -96,12 +122,16 @@ export function ProviderModal({
         toast(`Found ${names.length} local model${names.length === 1 ? "" : "s"}`);
         return;
       }
-      const data = await apiFetch<{ models: string[] }>("/api/ai/models/fetch", {
+      if (!savedId) {
+        setError("Save this provider with its API key first — then the latest models can be fetched from it.");
+        return;
+      }
+      const data = await apiFetch<{ models: unknown[] }>(`/api/ai/providers/${savedId}/models/refresh`, {
         method: "POST",
-        body: JSON.stringify({ provider, ...(apiKey ? { apiKey } : {}) }),
       });
-      setModels(data.models);
-      toast(`Loaded ${data.models.length} models from ${provider}`);
+      const names = modelIdsFor(Array.isArray(data?.models) ? data.models : [], provider);
+      setModels(names);
+      toast(`Loaded ${names.length} models from ${provider}`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not fetch models");
     } finally {
@@ -272,7 +302,7 @@ export function ProviderModal({
             <Select
               id="ai-model"
               className="h-10 flex-1"
-              value={models.includes(model) || model === CUSTOM ? model : CUSTOM}
+              value={usingCustom ? CUSTOM : model}
               onChange={(e) => setModel(e.target.value)}
             >
               {models.map((m) => (
@@ -293,7 +323,7 @@ export function ProviderModal({
           </div>
         </Field>
 
-        {(model === CUSTOM || !models.includes(model)) && (
+        {usingCustom && (
           <Field
             label="Custom Model ID"
             htmlFor="ai-custom-model"
@@ -302,7 +332,7 @@ export function ProviderModal({
             <Input
               id="ai-custom-model"
               className="h-10 font-mono"
-              value={customModel || (models.includes(model) ? "" : model)}
+              value={customModel || (model === CUSTOM ? "" : model)}
               onChange={(e) => setCustomModel(e.target.value)}
               placeholder="e.g. gpt-5.6"
             />

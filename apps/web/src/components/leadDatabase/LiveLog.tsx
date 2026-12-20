@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Card, CardHeader, CardTitle } from "@/components/ui/Card";
 import { apiFetch } from "@/lib/api";
+import { CopyTextButton } from "@/components/ui/CopyTextButton";
 
 export interface JobEvent {
   id: number;
@@ -23,6 +24,8 @@ const TYPE_LABEL: Record<string, string> = {
   job: "JOB",
   plan: "PLAN",
   relevance: "SCORE",
+  classify: "CLASSIFY",
+  qualify: "DECISION",
   source: "SOURCE",
   search: "SEARCH",
   lead: "LEAD",
@@ -42,7 +45,27 @@ function time(iso: string) {
  * (every 2s while the job is active, every 10s afterwards in case it is retried)
  * and follows the newest line unless the user has scrolled up.
  */
-export function LiveLog({ jobId, jobStatus }: { jobId: string; jobStatus: string }) {
+/** Plain-text version of the log, one line per event (for copying into a ticket or chat). */
+export function logText(events: JobEvent[]): string {
+  return events
+    .map((e) => `${new Date(e.createdAt).toISOString()}  ${(TYPE_LABEL[e.type] ?? e.type.toUpperCase()).padEnd(8)} ${e.level.toUpperCase().padEnd(7)} ${e.message}`)
+    .join("\n");
+}
+
+/** Every event of a job, oldest first (paged; capped at 10,000 lines). */
+export async function fetchAllJobEvents(jobId: string): Promise<JobEvent[]> {
+  const all: JobEvent[] = [];
+  let after = 0;
+  for (let page = 0; page < 20; page++) {
+    const r = await apiFetch<{ events: JobEvent[]; lastId: number }>(`/api/lead-database/jobs/${jobId}/events?after=${after}&limit=500`);
+    all.push(...r.events);
+    if (r.events.length < 500) break;
+    after = r.lastId;
+  }
+  return all;
+}
+
+export function LiveLog({ jobId, jobStatus, title = "Live log", className = "mt-5" }: { jobId: string; jobStatus: string; title?: string; className?: string }) {
   const [events, setEvents] = useState<JobEvent[]>([]);
   const [error, setError] = useState(false);
   const [follow, setFollow] = useState(true);
@@ -84,15 +107,16 @@ export function LiveLog({ jobId, jobStatus }: { jobId: string; jobStatus: string
   };
 
   return (
-    <Card className="mt-5">
+    <Card className={className}>
       <CardHeader>
         <CardTitle>
           <span className="inline-flex items-center gap-2">
             {active && <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-success" aria-hidden />}
-            Live log
+            {title}
           </span>
         </CardTitle>
-        <span className="text-sm text-ink-subtle">
+        <span className="flex flex-wrap items-center gap-3 text-sm text-ink-subtle">
+          <CopyTextButton getText={async () => logText(await fetchAllJobEvents(jobId))} disabled={events.length === 0} />
           {error ? "Reconnecting…" : active ? "Updating every 2 seconds" : "Job is not running"}
           {!follow && (
             <button type="button" className="ml-3 text-accent hover:underline" onClick={() => setFollow(true)}>

@@ -41,16 +41,21 @@ async function runOverpass(url: string, ql: string, ctx: SourceContext): Promise
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", "User-Agent": ctx.userAgent, Accept: "application/json" },
     body: `data=${encodeURIComponent(ql)}`,
+    // The query allows the server 90 s ([timeout:90]); a state-wide search often needs 60+ s on the main server.
+    signal: AbortSignal.timeout(120_000),
   });
   if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
     throw new SourceError(`Overpass busy (HTTP ${res.status})`, true);
   }
   if (res.status !== 200) throw new SourceError(`Overpass HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`, res.status >= 500);
   let json: { elements?: OverpassElement[]; remark?: string };
+  const raw = await res.text();
   try {
-    json = JSON.parse(await res.text());
+    json = JSON.parse(raw);
   } catch {
-    throw new SourceError("Overpass returned non-JSON", true);
+    // Overpass reports server-side failures as an HTML page with status 200; keep its message for the log.
+    const why = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").match(/(Error|runtime error|remark)[^.]{0,140}/i)?.[0];
+    throw new SourceError(`Overpass returned non-JSON${why ? ` (${why.trim()})` : ""}`, true);
   }
   if (json.remark && /timed out|out of memory|runtime error/i.test(json.remark)) throw new SourceError(`Overpass: ${json.remark.slice(0, 200)}`, true);
   return json.elements ?? [];
@@ -111,12 +116,15 @@ export function buildOverpassQuery(q: DiscoveryQuery, limit: number): string {
   if (tags.length === 0 && nameTerms.length === 0) throw new SourceError("no searchable industry, category or keyword", false);
   const areas: string[] = [];
   const header: string[] = [];
-  if (q.location.countryCode) {
-    header.push(`area["ISO3166-1"="${esc(q.location.countryCode.toUpperCase())}"][admin_level=2]->.country;`);
+  const cc = q.location.countryCode?.toUpperCase();
+  // A state is pinned to its country by its ISO 3166-2 code ("US-AL"), so the whole-country area is not
+  // intersected: for large countries that intersection is what makes public Overpass servers time out (502).
+  if (cc && !q.location.state) {
+    header.push(`area["ISO3166-1"="${esc(cc)}"][admin_level=2]->.country;`);
     areas.push("(area.country)");
   }
   if (q.location.state) {
-    header.push(`area["name"="${esc(q.location.state)}"]["boundary"="administrative"]->.state;`);
+    header.push(`area["name"="${esc(q.location.state)}"]["boundary"="administrative"]${cc ? `["ISO3166-2"~"^${esc(cc)}-"]` : ""}->.state;`);
     areas.push("(area.state)");
   }
   if (q.location.city) {
