@@ -25,6 +25,8 @@ import { applyDeliveryStatus, handleInboundMessage } from "../../src/modules/wha
 import { consentState, recordConsent } from "../../src/modules/whatsapp/consent";
 import { PermanentSendError, type WhatsAppProvider } from "../../src/modules/whatsapp/types";
 import { whatsappSendQueue } from "../../src/modules/whatsapp/sendQueue";
+import { dailyKey, resumeSending } from "../../src/modules/whatsapp/guardrails";
+import { env } from "../../src/lib/env";
 import { reviewEmails } from "../../src/modules/outreach/service";
 import { enqueueCurrentStage, maybeAdvanceCampaign } from "../../src/queues/orchestrator";
 import { generateEmailQueue, outreachGenerateQueue } from "../../src/queues/queues";
@@ -206,6 +208,8 @@ describe.runIf(DB_TESTS)("WhatsApp + AI outreach (real Postgres + Redis, mocked 
     const msg = async (id: string) => (await db.select().from(outreachMessages).where(eq(outreachMessages.id, id)))[0];
 
     beforeAll(async () => {
+      // Local-hours window off for these tests (it depends on the clock); it has its own unit test.
+      env.WHATSAPP_SEND_WINDOW = "";
       account = await newAccount();
       const c = await createCampaign({ channel: "WHATSAPP", status: "SENDING", testMode: true, whatsappAccountId: account.id });
       campaignIds.push(c.id);
@@ -274,6 +278,89 @@ describe.runIf(DB_TESTS)("WhatsApp + AI outreach (real Postgres + Redis, mocked 
       expect(await processWhatsAppSend(m.id, provider as unknown as WhatsAppProvider)).toBe("deferred");
       expect((await msg(m.id)).status).toBe("QUEUED");
       await db.update(campaigns).set({ status: "SENDING" }).where(eq(campaigns.id, campaignId));
+    });
+
+    describe("guardrails", () => {
+      const send = (id: string) => processWhatsAppSend(id, provider as unknown as WhatsAppProvider);
+      beforeAll(async () => {
+        await db.update(campaigns).set({ testMode: false }).where(eq(campaigns.id, campaignId));
+        for (const i of [6, 7, 8, 9]) {
+          await recordConsent({ channel: "WHATSAPP", address: N(i), status: "OPTED_IN", source: "manual", evidence: "Opted in at the counter (test)" });
+        }
+      });
+      afterAll(async () => {
+        await db.update(campaigns).set({ testMode: true }).where(eq(campaigns.id, campaignId));
+        await resumeSending(account.id);
+        await redis.del(dailyKey(account.id));
+      });
+
+      it("never messages the same number again until it replies", async () => {
+        const first = await message(N(6));
+        expect(await send(first.id)).toBe("sent");
+        const again = await message(N(6));
+        expect(await send(again.id)).toBe("skipped");
+        expect((await msg(again.id)).error).toMatch(/already got a message .* has not replied/);
+        expect(provider.calls.filter((c) => c === N(6))).toHaveLength(1);
+
+        await handleInboundMessage(N(6), "Yes, tell me more", "test");
+        const afterReply = await message(N(6));
+        expect(await send(afterReply.id)).toBe("sent");
+      });
+
+      it("adds the STOP line when a message has none, and blocks link shorteners", async () => {
+        const plain = await message(N(7), "QUEUED", { body: "Hi, quick question about your roofing jobs." });
+        provider.sendText.mockClear();
+        expect(await send(plain.id)).toBe("sent");
+        expect(provider.sendText.mock.calls[0][2]).toMatch(/Reply STOP/);
+
+        const shortLink = await message(N(8), "QUEUED", { body: "Hi! See https://bit.ly/abc123 Reply STOP to opt out." });
+        expect(await send(shortLink.id)).toBe("skipped");
+        expect((await msg(shortLink.id)).error).toMatch(/link shortener/);
+      });
+
+      it("a new number gets a small warm-up daily cap", async () => {
+        await redis.set(dailyKey(account.id), "10");
+        const m = await message(N(9));
+        expect(await send(m.id)).toBe("deferred");
+        expect((await msg(m.id)).status).toBe("QUEUED");
+        await redis.del(dailyKey(account.id));
+      });
+
+      it("pauses the account after repeated failures, and only an admin resume clears it", async () => {
+        provider.sendText.mockImplementationOnce(async () => { throw new Error("boom 1"); })
+          .mockImplementationOnce(async () => { throw new Error("boom 2"); })
+          .mockImplementationOnce(async () => { throw new Error("boom 3"); });
+        for (let i = 0; i < 3; i++) {
+          const m = await message(N(20 + i));
+          await recordConsent({ channel: "WHATSAPP", address: N(20 + i), status: "OPTED_IN", source: "manual", evidence: "test" });
+          await send(m.id).catch(() => undefined);
+        }
+        const [acc] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, account.id));
+        expect(acc.sendingPausedAt).not.toBeNull();
+        expect(acc.sendingPausedReason).toMatch(/3 messages in a row failed/);
+
+        await recordConsent({ channel: "WHATSAPP", address: N(30), status: "OPTED_IN", source: "manual", evidence: "test" });
+        const held = await message(N(30));
+        provider.sendText.mockClear();
+        expect(await send(held.id)).toBe("deferred");
+        expect(provider.sendText).not.toHaveBeenCalled();
+
+        const res = await call("POST", `/api/whatsapp/accounts/${account.id}/resume-sending`);
+        expect(res.status).toBe(200);
+        expect((await res.json()).account.guardrails.pausedAt).toBeNull();
+        expect(await send(held.id)).toBe("sent");
+      });
+
+      it("pauses the account when many recipients opt out", async () => {
+        for (const i of [40, 41, 42]) {
+          await recordConsent({ channel: "WHATSAPP", address: N(i), status: "OPTED_IN", source: "manual", evidence: "test" });
+          const m = await message(N(i));
+          expect(await send(m.id)).toBe("sent");
+          await handleInboundMessage(N(i), "stop", "test");
+        }
+        const [acc] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, account.id));
+        expect(acc.sendingPausedReason).toMatch(/opted out in the last 24 h/);
+      });
     });
   });
 
@@ -433,6 +520,27 @@ describe.runIf(DB_TESTS)("WhatsApp + AI outreach (real Postgres + Redis, mocked 
     await db.update(outreachMessages).set({ status: "REJECTED" }).where(eq(outreachMessages.leadId, l.id));
     await maybeAdvanceCampaign(c.id);
     expect((await db.select().from(campaigns).where(eq(campaigns.id, c.id)))[0].status).toMatch(/^COMPLETED/);
+  });
+
+  it("Email + WhatsApp campaign: email-only lead → email, WhatsApp-only lead → WhatsApp, both → both", async () => {
+    const c = await createCampaign({ channel: "MULTI_CHANNEL", status: "GENERATING_EMAILS", discoveryMode: "lead_database" });
+    campaignIds.push(c.id);
+    const [emailOnly] = await db.insert(leads).values({ campaignId: c.id, companyName: "Email Only Co", email: "hello@email-only.example", qualificationStatus: "QUALIFIED" }).returning();
+    const [waOnly] = await db.insert(leads).values({ campaignId: c.id, companyName: "WA Only Co", whatsapp: N(14), qualificationStatus: "QUALIFIED" }).returning();
+    const [both] = await db.insert(leads).values({ campaignId: c.id, companyName: "Both Co", email: "hi@both.example", whatsapp: N(15), qualificationStatus: "QUALIFIED" }).returning();
+    await enqueueCurrentStage(c.id);
+    const emailJob = (id: string) => generateEmailQueue.getJob(`generate-${id}-legacy`);
+    const waJob = (id: string) => outreachGenerateQueue.getJob(`wa-draft-${id}-legacy`);
+    expect(await emailJob(emailOnly.id)).toBeDefined();
+    expect(await waJob(emailOnly.id)).toBeUndefined();
+    expect(await emailJob(waOnly.id)).toBeUndefined();
+    expect(await waJob(waOnly.id)).toBeDefined();
+    expect(await emailJob(both.id)).toBeDefined();
+    expect(await waJob(both.id)).toBeDefined();
+    for (const l of [emailOnly, waOnly, both]) {
+      await (await emailJob(l.id))?.remove();
+      await (await waJob(l.id))?.remove();
+    }
   });
 
   it("email approval gate: unapproved emails are never queued; rejecting the last one completes the campaign", async () => {

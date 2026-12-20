@@ -21,6 +21,13 @@ function int(name: string, fallback: number): number {
   return Number.isNaN(n) ? fallback : n;
 }
 
+function num(name: string, fallback: number): number {
+  const v = process.env[name]?.trim();
+  if (v === undefined) return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function str(name: string, fallback = ""): string {
   return (process.env[name] ?? fallback).trim();
 }
@@ -151,6 +158,19 @@ export const env = {
   /** Fixed per-account throughput cap (messages per minute). A platform rate limit, not randomized. */
   WHATSAPP_SEND_PER_MINUTE: int("WHATSAPP_SEND_PER_MINUTE", 6),
   WHATSAPP_MAX_PER_DAY: int("WHATSAPP_MAX_PER_DAY", 100),
+  // ---- Sending guardrails (lower volume and stop early; no evasion techniques) ----
+  /** New linked numbers start with a small daily cap that grows over two weeks. */
+  WHATSAPP_WARMUP: bool("WHATSAPP_WARMUP", true),
+  /** A number that already got a message in this many days is not messaged again unless it replied. 0 = off. */
+  WHATSAPP_RECIPIENT_COOLDOWN_DAYS: int("WHATSAPP_RECIPIENT_COOLDOWN_DAYS", 7),
+  /** Local hours (recipient's country time zone) when messages may go out, "HH:MM-HH:MM"; empty = any time. */
+  WHATSAPP_SEND_WINDOW: str("WHATSAPP_SEND_WINDOW", "09:00-20:00"),
+  /** Time zone used when the recipient's country has no known zone. */
+  WHATSAPP_SEND_TIMEZONE: str("WHATSAPP_SEND_TIMEZONE", "UTC"),
+  /** Circuit breaker: pause the account after this many failed sends in a row. */
+  WHATSAPP_MAX_CONSECUTIVE_FAILURES: int("WHATSAPP_MAX_CONSECUTIVE_FAILURES", 3),
+  /** Circuit breaker: pause when opt-outs in 24 h reach this share of messages sent (needs at least 3 opt-outs). */
+  WHATSAPP_MAX_OPTOUT_RATE: num("WHATSAPP_MAX_OPTOUT_RATE", 0.05),
   WHATSAPP_CLOUD_API_VERSION: str("WHATSAPP_CLOUD_API_VERSION", "v21.0"),
   WHATSAPP_CLOUD_API_BASE: str("WHATSAPP_CLOUD_API_BASE", "https://graph.facebook.com"),
 };

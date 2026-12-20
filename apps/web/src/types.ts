@@ -962,7 +962,31 @@ export interface WhatsAppAccount {
   createdAt: string;
   updatedAt: string;
   sessionHealthy: boolean;
+  guardrails: WhatsAppGuardrailStatus | null;
   cloud: { phoneNumberId: string; templateName: string | null; templateLanguage: string | null; tokenSet: boolean } | null;
+}
+
+export interface WhatsAppGuardrailStatus {
+  dailyCap: number;
+  /** Days since this number was linked while it is still warming up; null once at the full cap. */
+  warmupDay: number | null;
+  sentToday: number;
+  failStreak: number;
+  sent24h: number;
+  optOuts24h: number;
+  pausedAt: string | null;
+  pausedReason: string | null;
+}
+
+export interface WhatsAppGuardrailSettings {
+  perMinute: number;
+  maxPerDay: number;
+  warmup: { untilDay: number; cap: number }[] | null;
+  recipientCooldownDays: number;
+  sendWindow: string | null;
+  fallbackTimeZone: string;
+  maxConsecutiveFailures: number;
+  maxOptOutRate: number;
 }
 
 export type ConsentState = "OPTED_IN" | "OPTED_OUT" | "UNKNOWN";

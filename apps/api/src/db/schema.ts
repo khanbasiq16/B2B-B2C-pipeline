@@ -1292,6 +1292,9 @@ export const whatsappAccounts = pgTable("whatsapp_accounts", {
   lastConnectedAt: timestamp("last_connected_at", { withTimezone: true }),
   lastDisconnectedAt: timestamp("last_disconnected_at", { withTimezone: true }),
   lastError: text("last_error"),
+  /** Set by the sending guardrails (circuit breaker); nothing is sent until an admin resumes. */
+  sendingPausedAt: timestamp("sending_paused_at", { withTimezone: true }),
+  sendingPausedReason: text("sending_paused_reason"),
   createdBy: text("created_by"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

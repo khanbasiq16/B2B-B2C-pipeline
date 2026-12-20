@@ -13,6 +13,7 @@ import { clearAuthState, hasStoredSession } from "../modules/whatsapp/authStore"
 import { mapCloudStatus, verifyWebhookSignature } from "../modules/whatsapp/cloudApi";
 import { consentHistory, consentStates, recordConsent } from "../modules/whatsapp/consent";
 import { publishControl } from "../modules/whatsapp/control";
+import { guardrailSettings, resumeSending } from "../modules/whatsapp/guardrails";
 import { toE164 } from "../modules/whatsapp/phone";
 import { applyDeliveryStatus, handleInboundMessage } from "../modules/whatsapp/statusUpdates";
 
@@ -37,6 +38,7 @@ whatsappRouter.get("/status", async (_req, res) => {
     encryptionConfigured: isEncryptionConfigured(),
     sendPerMinute: env.WHATSAPP_SEND_PER_MINUTE,
     maxPerDay: env.WHATSAPP_MAX_PER_DAY,
+    guardrails: guardrailSettings(),
   });
 });
 
@@ -121,6 +123,15 @@ whatsappRouter.post("/accounts/:id/reconnect", writeLimiter, async (req, res) =>
   await setAccountStatus(a.id, "RECONNECTING", { desiredState: "CONNECTED", lastError: null });
   setTimeout(() => void publishControl(a.id, "connect"), 1500);
   res.status(202).json({ account: await publicAccount((await getAccount(a.id))!) });
+});
+
+/** Clears a guardrail pause (circuit breaker) after an admin has checked the account. */
+whatsappRouter.post("/accounts/:id/resume-sending", writeLimiter, async (req, res) => {
+  const a = await getAccount(req.params.id);
+  if (!a) return res.status(404).json({ error: "account not found" });
+  await resumeSending(a.id);
+  log.info({ accountId: a.id, by: (req as any).user ?? "admin" }, "WhatsApp sending resumed after guardrail pause");
+  res.json({ account: await publicAccount((await getAccount(a.id))!) });
 });
 
 whatsappRouter.post("/accounts/:id/disconnect", writeLimiter, async (req, res) => {

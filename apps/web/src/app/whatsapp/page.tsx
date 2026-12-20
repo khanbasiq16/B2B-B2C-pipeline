@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Link2, Loader2, LogOut, MessageCircle, Plug, Plus, RefreshCw, ShieldCheck, Trash2, Unplug } from "lucide-react";
+import { AlertTriangle, Gauge, Link2, PlayCircle, Loader2, LogOut, MessageCircle, Plug, Plus, RefreshCw, ShieldCheck, Trash2, Unplug } from "lucide-react";
 import { DashboardShell } from "@/components/layout/DashboardShell";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge, type BadgeTone } from "@/components/ui/Badge";
@@ -15,7 +15,7 @@ import { useToast } from "@/components/ui/Toast";
 import { apiFetch, ApiError } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import { useAuthGuard } from "@/lib/useAuthGuard";
-import type { ConsentState, WhatsAppAccount, WhatsAppStatus } from "@/types";
+import type { ConsentState, WhatsAppAccount, WhatsAppGuardrailSettings, WhatsAppStatus } from "@/types";
 
 const STATUS: Record<WhatsAppStatus, { tone: BadgeTone; label: string }> = {
   DISCONNECTED: { tone: "neutral", label: "Disconnected" },
@@ -33,6 +33,7 @@ interface Runtime {
   encryptionConfigured: boolean;
   sendPerMinute: number;
   maxPerDay: number;
+  guardrails?: WhatsAppGuardrailSettings;
 }
 
 export default function WhatsAppPage() {
@@ -75,7 +76,7 @@ function WhatsAppContent() {
     return () => clearInterval(t);
   }, [load, transient]);
 
-  async function act(a: WhatsAppAccount, action: "connect" | "reconnect" | "disconnect" | "remove-session" | "delete") {
+  async function act(a: WhatsAppAccount, action: "connect" | "reconnect" | "disconnect" | "remove-session" | "resume-sending" | "delete") {
     setBusy(a.id);
     try {
       if (action === "delete") await apiFetch(`/api/whatsapp/accounts/${a.id}`, { method: "DELETE" });
@@ -87,6 +88,8 @@ function WhatsAppContent() {
             ? "Session removed: the device is logged out and its keys are deleted."
             : action === "delete"
               ? "Account deleted"
+              : action === "resume-sending"
+                ? "Sending resumed for this account"
               : `${action[0].toUpperCase()}${action.slice(1)} requested`
       );
       await load();
@@ -117,6 +120,11 @@ function WhatsAppContent() {
             <p>
               Messages only go to numbers with a recorded opt-in, after you approve each draft. A phone number found on a website is not consent, and is never assumed to be on
               WhatsApp. Replies like <code>STOP</code> opt the number out automatically.
+            </p>
+            {runtime?.guardrails && <GuardrailSummary g={runtime.guardrails} />}
+            <p className="text-sm">
+              These rules lower the risk; they cannot guarantee a number is never restricted. There are no tricks to hide automation (that breaks WhatsApp&apos;s terms and
+              tends to get numbers banned faster).
             </p>
           </div>
         </CardBody>
@@ -173,60 +181,97 @@ function WhatsAppContent() {
   );
 }
 
-function AccountRow({ account: a, busy, onAction }: { account: WhatsAppAccount; busy: boolean; onAction: (a: "connect" | "reconnect" | "disconnect" | "remove-session" | "delete") => void }) {
+function AccountRow({ account: a, busy, onAction }: { account: WhatsAppAccount; busy: boolean; onAction: (a: "connect" | "reconnect" | "disconnect" | "remove-session" | "resume-sending" | "delete") => void }) {
   const s = STATUS[a.status] ?? STATUS.ERROR;
   const live = ["CONNECTING", "QR_READY", "RECONNECTING"].includes(a.status);
   return (
     <li className="space-y-3 px-5 py-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <MessageCircle size={16} className="shrink-0 text-ink-subtle" />
-        <div className="min-w-0 flex-1">
-          <p className="flex flex-wrap items-center gap-2 text-md font-medium text-ink">
-            {a.label}
+      <div className="flex items-start gap-3">
+        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-ink-subtle">
+          <MessageCircle size={15} />
+        </span>
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <p className="truncate text-md font-medium text-ink">{a.label}</p>
             <Badge tone={s.tone} dot pulse={live}>
               {s.label}
             </Badge>
             <Badge tone="neutral">{a.provider === "BAILEYS" ? "Baileys (linked device)" : "Cloud API"}</Badge>
             {a.status === "CONNECTED" && (
-              <Badge tone={a.sessionHealthy ? "success" : "warning"}>{a.sessionHealthy ? "session healthy" : "no worker holds the session"}</Badge>
+              <Badge tone={a.sessionHealthy ? "success" : "warning"}>{a.sessionHealthy ? "Session healthy" : "No worker holds the session"}</Badge>
             )}
-          </p>
-          <p className="text-sm text-ink-subtle">
-            {a.phoneNumber ?? "number shown after connecting"} · last connected {a.lastConnectedAt ? formatDateTime(a.lastConnectedAt) : "never"} · last disconnected{" "}
-            {a.lastDisconnectedAt ? formatDateTime(a.lastDisconnectedAt) : "—"}
-          </p>
+          </div>
+          <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+            <div className="flex gap-1.5">
+              <dt className="text-ink-subtle">Number</dt>
+              <dd className={a.phoneNumber ? "font-mono text-ink" : "text-ink-muted"}>{a.phoneNumber ?? "shown after connecting"}</dd>
+            </div>
+            <div className="flex gap-1.5">
+              <dt className="text-ink-subtle">Last connected</dt>
+              <dd className="text-ink-muted">{a.lastConnectedAt ? formatDateTime(a.lastConnectedAt) : "never"}</dd>
+            </div>
+            {a.lastDisconnectedAt && (
+              <div className="flex gap-1.5">
+                <dt className="text-ink-subtle">Last disconnected</dt>
+                <dd className="text-ink-muted">{formatDateTime(a.lastDisconnectedAt)}</dd>
+              </div>
+            )}
+          </dl>
           {a.lastError && <p className="text-sm text-danger">{a.lastError}</p>}
+          {a.guardrails?.pausedAt && (
+            <div className="rounded-md border border-danger-border bg-danger-soft px-3 py-2 text-sm text-danger">
+              <strong>Sending paused by a guardrail</strong> ({formatDateTime(a.guardrails.pausedAt)}): {a.guardrails.pausedReason}
+            </div>
+          )}
+          {a.guardrails && (
+            <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-ink-subtle">
+              <Gauge size={12} />
+              <span>
+                Today: <span className="text-ink">{a.guardrails.sentToday}</span> / {a.guardrails.dailyCap}
+                {a.guardrails.warmupDay !== null && <> (warm-up, day {a.guardrails.warmupDay + 1})</>}
+              </span>
+              <span>
+                Last 24 h: {a.guardrails.sent24h} sent · {a.guardrails.optOuts24h} opted out
+              </span>
+              {a.guardrails.failStreak > 0 && <span className="text-warning">{a.guardrails.failStreak} failed in a row</span>}
+            </p>
+          )}
         </div>
-        <div className="flex flex-wrap gap-1">
-          {a.provider === "BAILEYS" && ["DISCONNECTED", "LOGGED_OUT", "ERROR"].includes(a.status) && (
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction("connect")}>
-              <Plug size={12} /> Connect
-            </Button>
-          )}
-          {a.provider === "BAILEYS" && ["CONNECTED", "RECONNECTING", "ERROR"].includes(a.status) && (
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction("reconnect")}>
-              <RefreshCw size={12} /> Reconnect
-            </Button>
-          )}
-          {a.status !== "DISCONNECTED" && a.status !== "LOGGED_OUT" && (
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => onAction("disconnect")}>
-              <Unplug size={12} /> Disconnect
-            </Button>
-          )}
-          {a.provider === "CLOUD_API" && a.status !== "CONNECTED" && (
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction("connect")}>
-              <Plug size={12} /> Enable
-            </Button>
-          )}
-          {a.provider === "BAILEYS" && (
-            <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => onAction("remove-session")}>
-              <LogOut size={12} /> Remove session
-            </Button>
-          )}
-          <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => onAction("delete")} aria-label="Delete account">
-            <Trash2 size={12} />
+        <Button size="sm" variant="danger-ghost" className="shrink-0" disabled={busy} onClick={() => onAction("delete")} aria-label="Delete account" title="Delete account">
+          <Trash2 size={13} />
+        </Button>
+      </div>
+      <div className="flex flex-wrap gap-2 pl-11">
+        {a.provider === "BAILEYS" && ["DISCONNECTED", "LOGGED_OUT", "ERROR"].includes(a.status) && (
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction("connect")}>
+            <Plug size={12} /> Connect
           </Button>
-        </div>
+        )}
+        {a.provider === "BAILEYS" && ["CONNECTED", "RECONNECTING", "ERROR"].includes(a.status) && (
+          <Button size="sm" disabled={busy} onClick={() => onAction("reconnect")}>
+            <RefreshCw size={12} /> Reconnect
+          </Button>
+        )}
+        {a.status !== "DISCONNECTED" && a.status !== "LOGGED_OUT" && (
+          <Button size="sm" disabled={busy} onClick={() => onAction("disconnect")}>
+            <Unplug size={12} /> Disconnect
+          </Button>
+        )}
+        {a.provider === "CLOUD_API" && a.status !== "CONNECTED" && (
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction("connect")}>
+            <Plug size={12} /> Enable
+          </Button>
+        )}
+        {a.guardrails?.pausedAt && (
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => onAction("resume-sending")} title="Only after you have checked why it was paused">
+            <PlayCircle size={12} /> Resume sending
+          </Button>
+        )}
+        {a.provider === "BAILEYS" && (
+          <Button size="sm" variant="danger-ghost" disabled={busy} onClick={() => onAction("remove-session")}>
+            <LogOut size={12} /> Remove session
+          </Button>
+        )}
       </div>
       {a.provider === "BAILEYS" && ["CONNECTING", "QR_READY"].includes(a.status) && <QrPanel accountId={a.id} />}
       {a.provider === "CLOUD_API" && a.cloud && (
@@ -460,5 +505,28 @@ function ConsentCard() {
         )}
       </CardBody>
     </Card>
+  );
+}
+
+function GuardrailSummary({ g }: { g: WhatsAppGuardrailSettings }) {
+  const rules = [
+    g.warmup ? `New numbers warm up: ${g.warmup.map((w) => `${w.cap}/day until day ${w.untilDay}`).join(", ")}, then ${g.maxPerDay}/day.` : `At most ${g.maxPerDay} messages per day.`,
+    `At most ${g.perMinute} messages per minute, one at a time.`,
+    g.recipientCooldownDays > 0 ? `A number is not messaged again for ${g.recipientCooldownDays} days unless it replies.` : null,
+    g.sendWindow ? `Only sent ${g.sendWindow} in the recipient's local time.` : null,
+    `Sending pauses automatically after ${g.maxConsecutiveFailures} failures in a row, if ${Math.round(g.maxOptOutRate * 100)}% or more recipients opt out in 24 h, or if WhatsApp refuses the number.`,
+    "Every message includes how to opt out; link shorteners and ALL-CAPS messages are blocked.",
+  ].filter(Boolean);
+  return (
+    <div>
+      <p className="flex items-center gap-1.5 font-medium text-ink">
+        <ShieldCheck size={14} className="text-success" /> Sending guardrails
+      </p>
+      <ul className="ml-5 mt-1 list-disc space-y-0.5 text-sm">
+        {rules.map((r) => (
+          <li key={r}>{r}</li>
+        ))}
+      </ul>
+    </div>
   );
 }

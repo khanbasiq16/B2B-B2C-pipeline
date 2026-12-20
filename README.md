@@ -310,6 +310,12 @@ Copy `.env.example` → `.env`. Never commit real values.
 | `WHATSAPP_ALLOW_BAILEYS` | `true` | Allow Baileys (unofficial) accounts; `false` = Cloud API only |
 | `WHATSAPP_SEND_PER_MINUTE` | `6` | Fixed per-account send rate |
 | `WHATSAPP_MAX_PER_DAY` | `100` | Per-account daily cap |
+| `WHATSAPP_WARMUP` | `true` | Lower daily caps for a newly linked number (10 → 25 → 50 over 14 days) |
+| `WHATSAPP_RECIPIENT_COOLDOWN_DAYS` | `7` | Don't message a number again until it replies (0 = off) |
+| `WHATSAPP_SEND_WINDOW` | `09:00-20:00` | Recipient-local sending hours (empty = any time) |
+| `WHATSAPP_SEND_TIMEZONE` | `UTC` | Time zone used when the recipient's country is unknown |
+| `WHATSAPP_MAX_CONSECUTIVE_FAILURES` | `3` | Pause the account after this many failed sends in a row |
+| `WHATSAPP_MAX_OPTOUT_RATE` | `0.05` | Pause the account when 24 h opt-outs reach this share of sends |
 | `WHATSAPP_LOG_LEVEL` | `warn` | Baileys log level (keep ≥ warn) |
 | `WHATSAPP_CLOUD_API_VERSION` / `WHATSAPP_CLOUD_API_BASE` | `v21.0` / graph.facebook.com | Cloud API endpoint |
 
@@ -367,6 +373,7 @@ Migration history:
 | `0018_keyword_discovery` | Keyword engine: job `min_relevance`/`expand_links`, result relevance + reasons, lead `site_text`, full-text `search_vector` |
 | `0020_lead_qualification` | Per job result: `lead_status`, business category/label, industry, business-type confidence, country status/confidence, contact quality, source reliability, full `qualification` JSON; lead `classification`; contact `email_category` + `evidence` |
 | `0021_campaign_discovery_link` | `discovery_jobs.campaign_id` / `campaign_run_id`: a Lead Database campaign's own discovery job |
+| `0022_whatsapp_guardrails` | `whatsapp_accounts.sending_paused_at` / `sending_paused_reason` (circuit breaker) |
 | `0019_outreach_channels_whatsapp` | Campaign channel / approval / WhatsApp account / AI profile; multiple AI outreach profiles; email review columns; WhatsApp numbers + AI classification on leads; Custom Crawler job options; `whatsapp_accounts`, encrypted `whatsapp_auth_state`, `outreach_messages`, `message_delivery_events`, `contact_consent_records` |
 
 ---
@@ -708,7 +715,28 @@ Email opt-outs, suppression, bounces and complaints are applied as before.
   mid-send after a crash is failed rather than sent twice. In campaign TEST mode sends are simulated
   (`TEST_SENT`). `SENT` means accepted by WhatsApp; `DELIVERED` / `READ` come only from receipts
   (Baileys) or webhooks (Cloud API). Every change is logged in `message_delivery_events`.
-- No anti-ban tricks: no random delays, no rotation, no contact scraping through WhatsApp.
+- **Sending guardrails** (`apps/api/src/modules/whatsapp/guardrails.ts`). They keep volume low and
+  stop early. They cannot guarantee that a Baileys number is never restricted; the Cloud API is the
+  supported route for volume.
+  - **Warm-up.** A newly linked number may send 10/day until day 3, 25/day until day 7 and 50/day
+    until day 14. After that the cap is `WHATSAPP_MAX_PER_DAY`. Turn this off with
+    `WHATSAPP_WARMUP=false`.
+  - **No repeats.** A number that got a message in the last `WHATSAPP_RECIPIENT_COOLDOWN_DAYS` (7) days
+    and has not replied is not messaged again; that message is marked `FAILED` with the reason.
+  - **Local hours.** Messages go out only within `WHATSAPP_SEND_WINDOW` (`09:00-20:00`, empty = any
+    time), in the time zone of the recipient's country; outside it they are deferred.
+  - **Circuit breaker.** The account's sending is paused, and the reason is shown on the WhatsApp page,
+    in any of these cases:
+    - `WHATSAPP_MAX_CONSECUTIVE_FAILURES` (3) sends fail in a row;
+    - opt-outs in 24 h reach `WHATSAPP_MAX_OPTOUT_RATE` (5%) of sends, with at least 3 opt-outs;
+    - WhatsApp refuses the number (403).
+
+    Queued messages wait until an admin presses **Resume sending**
+    (`POST /api/whatsapp/accounts/:id/resume-sending`).
+  - **Content.** Messages with link shorteners, more than 2 links, mostly CAPITALS or over 1500
+    characters are blocked. Every message carries the "Reply STOP" line.
+- No anti-ban tricks: no random delays, no typing simulation, no rotation, no message spinning, no
+  contact scraping through WhatsApp.
 
 ### Custom Crawler (Lead Discovery → Custom Crawler)
 

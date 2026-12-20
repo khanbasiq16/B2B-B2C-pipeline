@@ -5,6 +5,8 @@ import { logger } from "../../lib/logger";
 import { isOptOutText, recordConsent } from "./consent";
 import { DELIVERY_ORDER } from "./types";
 
+import { checkOptOutRate } from "./guardrails";
+
 const log = logger.child({ module: "whatsapp:status" });
 
 const rank = (s: string) => DELIVERY_ORDER.indexOf(s as (typeof DELIVERY_ORDER)[number]);
@@ -44,7 +46,7 @@ export async function applyDeliveryStatus(providerMessageId: string, status: "SE
  */
 export async function handleInboundMessage(fromE164: string, text: string | null | undefined, source: string) {
   const recent = await db
-    .select({ id: outreachMessages.id })
+    .select({ id: outreachMessages.id, accountId: outreachMessages.whatsappAccountId })
     .from(outreachMessages)
     .where(and(eq(outreachMessages.channel, "WHATSAPP"), eq(outreachMessages.recipient, fromE164), inArray(outreachMessages.status, ["SENT", "DELIVERED", "READ", "TEST_SENT"])))
     .limit(1);
@@ -52,6 +54,8 @@ export async function handleInboundMessage(fromE164: string, text: string | null
     await recordConsent({ channel: "WHATSAPP", address: fromE164, status: "OPTED_OUT", source, evidence: "inbound opt-out keyword", recordedBy: "system" });
     if (recent[0]) await db.insert(messageDeliveryEvents).values({ messageId: recent[0].id, status: "OPTED_OUT", detail: { source } });
     log.info({ source }, "WhatsApp opt-out recorded");
+    // Circuit breaker: many opt-outs means the messages are unwanted — pause before WhatsApp restricts the number.
+    if (recent[0]?.accountId) await checkOptOutRate(recent[0].accountId).catch((err) => log.warn({ err: (err as Error).message }, "opt-out rate check failed"));
     return "OPTED_OUT" as const;
   }
   if (recent[0]) await db.insert(messageDeliveryEvents).values({ messageId: recent[0].id, status: "REPLIED", detail: { source } });

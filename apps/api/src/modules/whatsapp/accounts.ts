@@ -3,6 +3,7 @@ import { db } from "../../db/client";
 import { whatsappAccounts } from "../../db/schema";
 import { decryptSecret, encryptSecret } from "../../ai/crypto";
 import { redis } from "../../lib/redis";
+import { accountGuardrailStatus } from "./guardrails";
 import type { WhatsAppAccountStatus } from "./types";
 
 export type WhatsAppAccount = typeof whatsappAccounts.$inferSelect;
@@ -62,6 +63,7 @@ export async function publicAccount(a: WhatsAppAccount) {
     lastConnectedAt: a.lastConnectedAt,
     lastDisconnectedAt: a.lastDisconnectedAt,
     lastError: a.lastError,
+    guardrails: await accountGuardrailStatus(a).catch(() => null),
     createdAt: a.createdAt,
     updatedAt: a.updatedAt,
     /** A worker currently holds this account's session (heartbeat lock present). */

@@ -12,6 +12,8 @@ import { e164ToJid, jidToE164 } from "./phone";
 import { applyDeliveryStatus, handleInboundMessage } from "./statusUpdates";
 import { NotConnectedError, PermanentSendError, type WhatsAppProvider } from "./types";
 
+import { pauseSending } from "./guardrails";
+
 const log = logger.child({ module: "whatsapp:baileys" });
 
 /** Baileys DisconnectReason codes (Boom statusCode on lastDisconnect.error). */
@@ -259,6 +261,8 @@ export class BaileysManager implements WhatsAppProvider {
         await this.teardown(accountId, { status: "LOGGED_OUT", error: "Logged out from the phone (401); scan a new QR code to link again", desired: "DISCONNECTED" });
         return;
       case "stop":
+        // 403: WhatsApp refused the number — keep sending paused until an admin has looked at it.
+        if (code === DISCONNECT.forbidden) await pauseSending(accountId, "WhatsApp refused this number (403). It may be restricted; check WhatsApp on the phone before resuming.").catch(() => undefined);
         await this.teardown(accountId, { status: "ERROR", error: action.reason, desired: "DISCONNECTED" });
         return;
       case "qr_expired":

@@ -148,6 +148,52 @@ function QueryPreview({
 /*  Main modal                                                                  */
 /* ─────────────────────────────────────────────────────────────────────────── */
 
+/* ── New-campaign draft, kept in this browser so an accidental close loses nothing ── */
+const DRAFT_KEY = "leadgen:new-campaign-draft:v1";
+
+interface FormDraft {
+  campaignName: string;
+  countryCode: string;
+  regionName: string;
+  businessType: string;
+  customBusiness: string;
+  useCustomBusiness: boolean;
+  targetLeadCount: number;
+  scraperConfigId: string;
+  description: string;
+  searchKeywords: string;
+  senderName: string;
+  emailSubjectTemplate: string;
+  emailBodyTemplate: string;
+  outreachStrategy: OutreachStrategy;
+  customPitch: string;
+  emailDetailLevel: EmailDetailLevel;
+  emailTone: EmailTone;
+  customTone: string;
+  channel: CampaignChannel;
+  requireApproval: boolean;
+  whatsappAccountId: string;
+  outreachProfileId: string;
+}
+
+function readDraft(): FormDraft | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY);
+    return raw ? (JSON.parse(raw) as FormDraft) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(d: FormDraft | null) {
+  try {
+    if (d) window.localStorage.setItem(DRAFT_KEY, JSON.stringify(d));
+    else window.localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    /* storage full or blocked: the form still works, just without a saved draft */
+  }
+}
+
 export function NewCampaignModal({
   open,
   onOpenChange,
@@ -192,6 +238,10 @@ export function NewCampaignModal({
   const [scrapers, setScrapers] = useState<ScraperConfig[]>([]);
   const [activeScraperName, setActiveScraperName] = useState("Environment fallback");
   const previousCountryCode = useRef("");
+  /** Only a brand-new campaign keeps a draft (not edit / duplicate). */
+  const usesDraft = mode === "create" && !initial;
+  const skipNextSave = useRef(false);
+  const [draftRestored, setDraftRestored] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -274,32 +324,93 @@ export function NewCampaignModal({
       setWhatsappAccountId(initial.whatsappAccountId ?? "");
       setOutreachProfileId(initial.outreachProfileId ?? "");
     } else {
-      setCampaignName("");
-      previousCountryCode.current = "";
-      setCountryCode("");
-      setRegionName("");
-      setBusinessType("");
-      setCustomBusiness("");
-      setUseCustomBusiness(false);
-      setTargetLeadCount(20);
-      setScraperConfigId(sourceValueFor(defaultDiscoveryMode));
-      setDescription("");
-      setSearchKeywords("");
-      setSenderName("");
-      setEmailSubjectTemplate("");
-      setEmailBodyTemplate("");
-      setOutreachStrategy("website_redesign");
-      setCustomPitch("");
-      setEmailDetailLevel("detailed");
-      setEmailTone("consultative");
-      setCustomTone("");
-      setChannel("EMAIL");
-      setRequireApproval(true);
-      setWhatsappAccountId("");
-      setOutreachProfileId("");
+      const draft = mode === "create" ? readDraft() : null;
+      applyForm({ ...emptyForm(), ...(draft ?? {}) });
+      setDraftRestored(Boolean(draft));
+      skipNextSave.current = true; // don't overwrite the draft with the pre-restore values
     }
     setError(null);
-  }, [open, initial, defaultDiscoveryMode]);
+  }, [open, initial, defaultDiscoveryMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function emptyForm(): FormDraft {
+    return {
+      campaignName: "",
+      countryCode: "",
+      regionName: "",
+      businessType: "",
+      customBusiness: "",
+      useCustomBusiness: false,
+      targetLeadCount: 20,
+      scraperConfigId: sourceValueFor(defaultDiscoveryMode),
+      description: "",
+      searchKeywords: "",
+      senderName: "",
+      emailSubjectTemplate: "",
+      emailBodyTemplate: "",
+      outreachStrategy: "website_redesign",
+      customPitch: "",
+      emailDetailLevel: "detailed",
+      emailTone: "consultative",
+      customTone: "",
+      channel: "EMAIL",
+      requireApproval: true,
+      whatsappAccountId: "",
+      outreachProfileId: "",
+    };
+  }
+
+  function applyForm(f: FormDraft) {
+    previousCountryCode.current = f.countryCode;
+    setCampaignName(f.campaignName);
+    setCountryCode(f.countryCode);
+    setRegionName(f.regionName);
+    setBusinessType(f.businessType);
+    setCustomBusiness(f.customBusiness);
+    setUseCustomBusiness(f.useCustomBusiness);
+    setTargetLeadCount(f.targetLeadCount);
+    setScraperConfigId(f.scraperConfigId);
+    setDescription(f.description);
+    setSearchKeywords(f.searchKeywords);
+    setSenderName(f.senderName);
+    setEmailSubjectTemplate(f.emailSubjectTemplate);
+    setEmailBodyTemplate(f.emailBodyTemplate);
+    setOutreachStrategy(f.outreachStrategy);
+    setCustomPitch(f.customPitch);
+    setEmailDetailLevel(f.emailDetailLevel);
+    setEmailTone(f.emailTone);
+    setCustomTone(f.customTone);
+    setChannel(f.channel);
+    setRequireApproval(f.requireApproval);
+    setWhatsappAccountId(f.whatsappAccountId);
+    setOutreachProfileId(f.outreachProfileId);
+  }
+
+  function clearForm() {
+    writeDraft(null);
+    applyForm(emptyForm());
+    setDraftRestored(false);
+    setError(null);
+  }
+
+  /* ── keep the draft saved while typing (new campaigns only) ── */
+  const formSnapshot: FormDraft = {
+    campaignName, countryCode, regionName, businessType, customBusiness, useCustomBusiness, targetLeadCount, scraperConfigId,
+    description, searchKeywords, senderName, emailSubjectTemplate, emailBodyTemplate, outreachStrategy, customPitch,
+    emailDetailLevel, emailTone, customTone, channel, requireApproval, whatsappAccountId, outreachProfileId,
+  };
+  const snapshotJson = JSON.stringify(formSnapshot);
+  useEffect(() => {
+    if (!open || !usesDraft) return;
+    if (skipNextSave.current) {
+      skipNextSave.current = false;
+      return;
+    }
+    const t = setTimeout(() => {
+      // An untouched form is not a draft.
+      writeDraft(snapshotJson === JSON.stringify(emptyForm()) ? null : formSnapshot);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [snapshotJson, open, usesDraft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!open) return;
@@ -388,6 +499,10 @@ export function NewCampaignModal({
         method: mode === "edit" ? "PATCH" : "POST",
         body: JSON.stringify(payload),
       });
+      if (usesDraft) {
+        writeDraft(null);
+        setDraftRestored(false);
+      }
       onCreated(data.campaign);
       onOpenChange(false);
     } catch (err) {
@@ -438,7 +553,16 @@ export function NewCampaignModal({
       className="max-w-[580px]"
       footer={
         <>
-          <span className="flex-1" />
+          {usesDraft && draftRestored ? (
+            <span className="flex flex-1 items-center gap-2 text-xs text-ink-subtle">
+              Draft restored
+              <button type="button" className="text-accent hover:underline" onClick={clearForm} disabled={saving}>
+                Clear form
+              </button>
+            </span>
+          ) : (
+            <span className="flex-1" />
+          )}
           <Button onClick={() => onOpenChange(false)} disabled={saving}>
             Cancel
           </Button>
