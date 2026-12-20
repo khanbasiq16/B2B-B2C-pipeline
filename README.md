@@ -521,6 +521,15 @@ found a lead in `leads.lead_sources`.
 
 ## Local AI (Ollama)
 
+**Model downloads and file location (Settings → Local AI).**
+
+- **Downloads run on the server.** **Pull Model** starts the download on the API server, so closing the page or losing the browser connection does not stop it.
+- **What the Downloads section shows:** overall and per-layer progress, MB downloaded, speed, time left, the attempt number and a download log with **Copy logs**.
+- **Retries:** network errors and stalled connections are retried automatically, up to 5 attempts with backoff. Ollama keeps the layers it already downloaded, so a retry continues where it stopped.
+- **Model file location:** each installed model shows its weights file (for example `/root/.ollama/models/blobs/sha256-…`). The **Model file location** card shows the folder in the container, the Docker volume (`<project>_ollama_data`) and the Windows Docker Desktop path (`\\wsl.localhost\docker-desktop\mnt\docker-desktop-disk\data\docker\volumes\<volume>\_data\models`). If your folder is elsewhere, set `OLLAMA_MODELS_HOST_PATH` to show it instead.
+- **Endpoints:** `POST /api/local/models/pull` (returns 202), `GET /api/local/pulls`, `POST /api/local/pulls/:id/cancel`, `POST /api/local/pulls/:id/retry`, `DELETE /api/local/pulls/:id`.
+- **History limit:** the download history is kept in the API's memory (the last 20 finished downloads) and is cleared when the API restarts.
+
 **Settings → Local AI** manages an Ollama runtime: health status, installed models, pull and delete.
 Inference runs through a concurrency gate (`LOCAL_LLM_MAX_CONCURRENCY`) with the timeout, context
 and keep-alive settings above. Add an **Ollama** provider in AI Providers to route features to a
