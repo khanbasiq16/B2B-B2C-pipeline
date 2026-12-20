@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  FolderOpen,
   HardDrive,
   Loader2,
   RefreshCw,
@@ -22,7 +23,9 @@ import { Field, Input } from "@/components/ui/Field";
 import { ConfirmDialog, Modal } from "@/components/ui/Modal";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { useToast } from "@/components/ui/Toast";
-import { apiFetch, apiUrl, ApiError } from "@/lib/api";
+import { apiFetch, ApiError } from "@/lib/api";
+import { CopyButton } from "@/components/ui/CopyButton";
+import { ModelDownloads } from "@/components/localAI/ModelDownloads";
 import { formatRelative } from "@/lib/format";
 import { useAuthGuard } from "@/lib/useAuthGuard";
 import type { LocalAIStatus, LocalModel } from "@/types";
@@ -52,6 +55,7 @@ function LocalAIContent() {
   const [deleteTarget, setDeleteTarget] = useState<LocalModel | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [busyModel, setBusyModel] = useState<string | null>(null);
+  const [pullsKey, setPullsKey] = useState(0);
 
   const load = useCallback(async (opts: { silent?: boolean } = {}) => {
     try {
@@ -311,6 +315,13 @@ function LocalAIContent() {
                         .filter(Boolean)
                         .join(" · ")}
                     </p>
+                    {model.files?.blobPath && (
+                      <p className="mt-0.5 flex min-w-0 items-center gap-1 font-mono text-xs text-ink-subtle" title="Model weights inside the Ollama container">
+                        <FolderOpen size={11} className="shrink-0" />
+                        <span className="truncate">{model.files.blobPath}</span>
+                        <CopyButton value={model.files.blobPath} label="Copy file path" />
+                      </p>
+                    )}
                   </div>
 
                   <Badge tone="info">LOCAL</Badge>
@@ -349,10 +360,14 @@ function LocalAIContent() {
         )}
       </div>
 
+      <ModelDownloads refreshKey={pullsKey} onInstalled={() => load({ silent: true })} />
+
+      {status?.storage && <StorageCard storage={status.storage} />}
+
       <PullModelModal
         open={pullOpen}
         onOpenChange={setPullOpen}
-        onComplete={() => load()}
+        onStarted={() => setPullsKey((k) => k + 1)}
       />
 
       <ConfirmDialog
@@ -395,24 +410,53 @@ function Cell({
   );
 }
 
+function StorageCard({ storage }: { storage: NonNullable<LocalAIStatus["storage"]> }) {
+  const rows: { label: string; value: string | null; hint: string }[] = [
+    { label: "Inside the Ollama container", value: storage.containerPath, hint: "blobs/ = model weights (sha256-… files), manifests/ = model names and tags" },
+    { label: "Windows (Docker Desktop) — paste in File Explorer", value: storage.hostPath ?? storage.windowsPath, hint: storage.hostPath ? "Set with OLLAMA_MODELS_HOST_PATH" : "Docker Desktop keeps volumes inside its WSL disk; this path opens them from Windows" },
+    { label: "Docker volume", value: storage.volume, hint: storage.dockerVolumePath ? `Linux path inside Docker: ${storage.dockerVolumePath}` : "Pulled models survive docker compose down; docker compose down -v deletes them" },
+  ];
+  return (
+    <section className="mt-6 rounded-xl border border-line bg-surface">
+      <div className="flex items-center gap-2 px-5 py-4">
+        <FolderOpen size={16} className="text-accent" />
+        <h2 className="text-lg font-semibold tracking-tight text-ink">Model file location</h2>
+      </div>
+      <dl className="divide-y divide-line border-t border-line">
+        {rows
+          .filter((r) => r.value)
+          .map((r) => (
+            <div key={r.label} className="px-5 py-3">
+              <dt className="text-2xs font-medium uppercase tracking-wider text-ink-subtle">{r.label}</dt>
+              <dd className="mt-1 flex min-w-0 items-center gap-1.5">
+                <code className="min-w-0 truncate font-mono text-sm text-ink">{r.value}</code>
+                <CopyButton value={r.value!} label="Copy path" />
+              </dd>
+              <p className="mt-0.5 text-xs text-ink-subtle">{r.hint}</p>
+            </div>
+          ))}
+      </dl>
+    </section>
+  );
+}
+
 /**
- * Streams NDJSON pull progress from the API so the admin sees a real
- * percentage rather than an indeterminate spinner.
+ * Starts a model download on the server. Progress, speed, retries and the log are shown
+ * in the Downloads section, so the dialog closes at once and the download survives a
+ * closed tab or a dropped browser connection.
  */
 function PullModelModal({
   open,
   onOpenChange,
-  onComplete,
+  onStarted,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onComplete: () => void;
+  onStarted: () => void;
 }) {
   const toast = useToast();
   const [model, setModel] = useState("");
-  const [pulling, setPulling] = useState(false);
-  const [statusText, setStatusText] = useState("");
-  const [percent, setPercent] = useState<number | null>(null);
+  const [starting, setStarting] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
 
   const normalizedModel = model.trim();
@@ -427,9 +471,7 @@ function PullModelModal({
   useEffect(() => {
     if (!open) {
       setModel("");
-      setPulling(false);
-      setStatusText("");
-      setPercent(null);
+      setStarting(false);
       setFailure(null);
     }
   }, [open]);
@@ -438,78 +480,37 @@ function PullModelModal({
     e.preventDefault();
     const name = normalizedModel;
     if (!name) return;
-
-    setPulling(true);
+    setStarting(true);
     setFailure(null);
-    setStatusText("Contacting runtime…");
-
     try {
-      const res = await fetch(apiUrl("/api/local/models/pull"), {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: name }),
-      });
-      if (!res.ok || !res.body) throw new Error(`Server responded ${res.status}`);
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const event = JSON.parse(line) as {
-            type: string;
-            status?: string;
-            percent?: number | null;
-            ok?: boolean;
-            error?: string;
-          };
-          if (event.type === "progress") {
-            setStatusText(event.status ?? "Downloading…");
-            setPercent(event.percent ?? null);
-          } else if (event.type === "done") {
-            if (event.ok) {
-              toast(`${name} installed`);
-              onComplete();
-              onOpenChange(false);
-            } else {
-              setFailure(event.error ?? modelSuggestion ?? "The pull failed");
-            }
-          }
-        }
-      }
+      await apiFetch("/api/local/models/pull", { method: "POST", body: JSON.stringify({ model: name }) });
+      toast(`Downloading ${name} — progress is shown under Downloads`);
+      onStarted();
+      onOpenChange(false);
     } catch (err) {
-      setFailure((err as Error).message);
+      setFailure(err instanceof ApiError ? err.message : (err as Error).message);
     } finally {
-      setPulling(false);
+      setStarting(false);
     }
   }
 
   return (
     <Modal
       open={open}
-      onOpenChange={(next) => !pulling && onOpenChange(next)}
+      onOpenChange={onOpenChange}
       title="Pull Model"
-      description="Downloads a model onto this machine from the Ollama library."
+      description="Downloads a model onto this machine from the Ollama library. The download runs on the server; you can close this page."
       footer={
         <>
           <span className="flex-1" />
-          <Button onClick={() => onOpenChange(false)} disabled={pulling}>
+          <Button onClick={() => onOpenChange(false)} disabled={starting}>
             Cancel
           </Button>
-          <Button variant="primary" type="submit" form="pull-model-form" disabled={pulling || !model.trim()}>
-            {pulling ? (
+          <Button variant="primary" type="submit" form="pull-model-form" disabled={starting || !model.trim()}>
+            {starting ? (
               <>
                 <Loader2 size={12} className="animate-spin" />
-                Downloading…
+                Starting…
               </>
             ) : (
               "Download Model"
@@ -530,14 +531,14 @@ function PullModelModal({
             value={model}
             onChange={(e) => setModel(e.target.value)}
             placeholder="llama3.2:1b"
-            disabled={pulling}
+            disabled={starting}
             required
           />
         </Field>
 
         <div className="flex flex-wrap gap-2">
           {quickModels.map((name) => (
-            <Button key={name} type="button" size="sm" variant="ghost" onClick={() => setModel(name)} disabled={pulling}>
+            <Button key={name} type="button" size="sm" variant="ghost" onClick={() => setModel(name)} disabled={starting}>
               {name}
             </Button>
           ))}
@@ -556,23 +557,6 @@ function PullModelModal({
             and memory to run the size you pick. Larger models need considerably more RAM.
           </p>
         </div>
-
-        {pulling && (
-          <div>
-            <div className="mb-1.5 flex items-baseline justify-between gap-3">
-              <span className="truncate text-sm text-ink-muted">{statusText}</span>
-              {percent !== null && (
-                <span className="tabular text-sm font-medium text-ink">{percent}%</span>
-              )}
-            </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
-              <div
-                className="h-full rounded-full bg-accent transition-all duration-300"
-                style={{ width: percent !== null ? `${percent}%` : "100%" }}
-              />
-            </div>
-          </div>
-        )}
 
         {failure && <ErrorState message={failure} />}
       </form>

@@ -51,7 +51,7 @@ export interface ModelPull {
 }
 
 const MAX_ATTEMPTS = 5;
-const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+let RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
 const MAX_LOG_LINES = 400;
 const KEEP_FINISHED = 20;
 /** No byte for this long means the connection is stuck: abort and retry. */
@@ -348,7 +348,10 @@ export function dismissPull(id: string): boolean {
   return pulls.delete(id);
 }
 
-/** Test hook. */
+/** Test hooks. */
 export function _resetPulls() {
   pulls.clear();
+}
+export function _setRetryDelays(ms: number[]) {
+  RETRY_DELAYS_MS = ms;
 }
