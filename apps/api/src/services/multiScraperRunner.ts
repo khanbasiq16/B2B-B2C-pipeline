@@ -460,6 +460,10 @@ export async function ingestNextMultiBatch(campaignId: string, campaignRunId?: s
           sourceRunId: nextRun.runId,
           leadSources: [source],
           scrapeStatus: "SCRAPED",
+          qualificationStatus: "PENDING",
+          emailDiscoveryStatus: "PENDING",
+          emailGenerationStatus: "PENDING",
+          emailStatus: "NOT_READY",
         })
         .onConflictDoNothing({ target: [leads.campaignId, leads.domain] })
         .returning();
@@ -481,14 +485,6 @@ export async function ingestNextMultiBatch(campaignId: string, campaignRunId?: s
         status: "Lead Found",
         message: `[${scraper.name}] Found: ${insertedLead.companyName}`,
         payload: { scraperRunId: nextRun.id, source },
-      });
-      await recordLeadEvent({
-        campaignId,
-        campaignRunId: runId,
-        leadId: insertedLead.id,
-        status: insertedLead.email ? "Email Found" : "Email Missing",
-        message: insertedLead.email ? `[${scraper.name}] Email found: ${insertedLead.email}` : `[${scraper.name}] Email missing: ${insertedLead.companyName}`,
-        payload: { scraperRunId: nextRun.id, email: insertedLead.email },
       });
     }
 

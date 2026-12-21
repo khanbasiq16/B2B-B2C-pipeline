@@ -16,63 +16,99 @@ interface Step {
   state: StepState;
 }
 
-/** Pipeline stages derived from the lead's own stored columns. */
+/** Strict sequential pipeline stages derived purely from backend status columns. */
 function stepsFor(lead: Lead): Step[] {
-  const qualified = lead.qualificationStatus === "QUALIFIED";
-  const generated = Boolean(lead.emailSubject || lead.emailBody);
-  const sent = lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED";
+  const scrapeDone = lead.scrapeStatus === "SCRAPED";
+  const scrapeFailed = lead.scrapeStatus === "FAILED";
+  const scrapeState: StepState = scrapeDone ? "done" : scrapeFailed ? "failed" : "active";
+
+  const qualDone = scrapeDone && lead.qualificationStatus === "QUALIFIED";
+  const qualFailed = lead.qualificationStatus === "FAILED" || lead.qualificationStatus === "DISQUALIFIED";
+  const qualActive = scrapeDone && lead.qualificationStatus === "ANALYZING";
+  const qualState: StepState = qualDone ? "done" : qualFailed ? "failed" : qualActive ? "active" : "pending";
+
+  const discoveryStatus = lead.emailDiscoveryStatus ?? "PENDING";
+  const discoveryDone = qualDone && discoveryStatus === "COMPLETED";
+  const discoveryFailed = qualDone && discoveryStatus === "FAILED";
+  const discoveryActive = qualDone && discoveryStatus === "IN_PROGRESS";
+  const discoveryState: StepState = discoveryDone
+    ? "done"
+    : discoveryFailed
+      ? "failed"
+      : discoveryActive
+        ? "active"
+        : "pending";
+
+  const genStatus = lead.emailGenerationStatus ?? "PENDING";
+  const genDone = discoveryDone && genStatus === "COMPLETED";
+  const genFailed = discoveryDone && genStatus === "FAILED";
+  const genActive = discoveryDone && genStatus === "IN_PROGRESS";
+  const genState: StepState = genDone ? "done" : genFailed ? "failed" : genActive ? "active" : "pending";
+
+  const sent = genDone && (lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED");
+  const deliveryFailed = genDone && lead.emailStatus === "FAILED";
+  const deliveryActive = genDone && (lead.emailStatus === "SENDING" || lead.emailStatus === "QUEUED");
+  const deliveryState: StepState = sent
+    ? "done"
+    : deliveryFailed
+      ? "failed"
+      : deliveryActive
+        ? "active"
+        : "pending";
 
   return [
-    { label: "Lead Scraped", detail: "Completed", state: "done" },
+    {
+      label: "Lead Scraped",
+      detail: scrapeDone ? "Completed" : scrapeFailed ? (lead.lastError ?? "Failed") : "In progress",
+      state: scrapeState,
+    },
     {
       label: "Qualification",
-      detail:
-        lead.qualificationStatus === "QUALIFIED"
-          ? lead.websiteOpportunityScore != null
-            ? `Qualified · score ${lead.websiteOpportunityScore}/10`
-            : "Qualified"
-          : lead.qualificationStatus === "DISQUALIFIED"
-            ? lead.email
-              ? "Disqualified"
-              : "No email address found"
-            : lead.qualificationStatus === "FAILED"
-              ? (lead.lastError ?? "Failed")
-              : "In progress",
-      state:
-        lead.qualificationStatus === "QUALIFIED"
-          ? "done"
-          : lead.qualificationStatus === "DISQUALIFIED"
-            ? "skipped"
-            : lead.qualificationStatus === "FAILED"
-              ? "failed"
-              : "active",
+      detail: qualDone
+        ? lead.websiteOpportunityScore != null
+          ? `Completed · score ${lead.websiteOpportunityScore}/10`
+          : "Completed"
+        : qualFailed
+          ? (lead.lastError ?? "Failed")
+          : qualActive
+            ? "In progress"
+            : "Pending",
+      state: qualState,
     },
     {
       label: "Email Discovery",
-      detail: lead.email ?? "No email found",
-      state: lead.email ? "done" : qualified ? "active" : "skipped",
+      detail: discoveryDone
+        ? (lead.email ?? "Completed")
+        : discoveryFailed
+          ? (lead.emailDiscoveryError ?? lead.lastError ?? "Failed")
+          : discoveryActive
+            ? "In progress"
+            : "Pending",
+      state: discoveryState,
     },
     {
-      label: "AI Email",
-      detail: generated ? "Generated" : lead.email ? "Not generated yet" : "Skipped",
-      state: generated ? "done" : lead.email ? "active" : "skipped",
+      label: "AI Email Generation",
+      detail: genDone
+        ? "Completed"
+        : genFailed
+          ? (lead.emailGenerationError ?? lead.lastError ?? "Failed")
+          : genActive
+            ? "In progress"
+            : "Pending",
+      state: genState,
     },
     {
       label: "Delivery",
       detail: sent
-        ? `Sent${lead.emailSentAt ? ` at ${formatTime(lead.emailSentAt)}` : ""}`
-        : lead.emailStatus === "FAILED"
-          ? (lead.emailError ?? lead.lastError ?? "Delivery failed")
-          : lead.emailStatus === "SENDING" || lead.emailStatus === "QUEUED"
+        ? `Completed${lead.emailSentAt ? ` · ${formatTime(lead.emailSentAt)}` : ""}`
+        : deliveryFailed
+          ? (lead.emailError ?? lead.lastError ?? "Failed")
+          : deliveryActive
             ? "In progress"
-            : "Not sent",
-      state: sent
-        ? "done"
-        : lead.emailStatus === "FAILED"
-          ? "failed"
-          : lead.emailStatus === "SENDING" || lead.emailStatus === "QUEUED"
-            ? "active"
-            : "pending",
+            : genDone && lead.emailStatus === "READY"
+              ? "Pending (ready to send)"
+              : "Pending",
+      state: deliveryState,
     },
   ];
 }
@@ -107,6 +143,16 @@ export function LiveActivityItem({
   const lastEvent = log.events[log.events.length - 1];
   const time = lastEvent?.createdAt ?? lead.emailSentAt ?? lead.createdAt;
 
+  const leadFailed =
+    lead.scrapeStatus === "FAILED" ||
+    lead.qualificationStatus === "FAILED" ||
+    lead.qualificationStatus === "DISQUALIFIED" ||
+    lead.emailDiscoveryStatus === "FAILED" ||
+    lead.emailGenerationStatus === "FAILED" ||
+    lead.emailStatus === "FAILED";
+  const leadDone = lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED";
+  const headerState: StepState = leadDone ? "done" : leadFailed ? "failed" : "active";
+
   return (
     <li className="overflow-hidden rounded-xl border border-line bg-surface">
       <button
@@ -117,23 +163,13 @@ export function LiveActivityItem({
         <span
           className={cn(
             "flex h-6 w-6 shrink-0 items-center justify-center rounded-full border",
-            STEP_STYLE[
-              lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED"
-                ? "done"
-                : lead.emailStatus === "FAILED" || lead.qualificationStatus === "FAILED"
-                  ? "failed"
-                  : lead.qualificationStatus === "DISQUALIFIED"
-                    ? "skipped"
-                    : "active"
-            ]
+            STEP_STYLE[headerState]
           )}
         >
-          {lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED" ? (
+          {leadDone ? (
             <Check size={12} />
-          ) : lead.emailStatus === "FAILED" || lead.qualificationStatus === "FAILED" ? (
+          ) : leadFailed ? (
             <AlertTriangle size={11} />
-          ) : lead.qualificationStatus === "DISQUALIFIED" ? (
-            <MinusCircle size={11} />
           ) : (
             <Loader2 size={11} className="animate-spin" />
           )}
@@ -142,7 +178,13 @@ export function LiveActivityItem({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-md font-medium text-ink">{lead.companyName}</span>
           <span className="block truncate text-sm text-ink-subtle">
-            {lead.email ?? "No email found"}
+            {lead.emailDiscoveryStatus === "COMPLETED" && lead.email
+              ? lead.email
+              : lead.emailDiscoveryStatus === "FAILED"
+                ? (lead.emailDiscoveryError ?? "No email found")
+                : lead.emailDiscoveryStatus === "IN_PROGRESS"
+                  ? "Discovering email…"
+                  : "Email discovery pending"}
           </span>
         </span>
 

@@ -8,6 +8,7 @@ import {
   Loader2,
   MapPin,
   Pencil,
+  Plus,
   Search,
   Sliders,
   Sparkles,
@@ -22,6 +23,7 @@ import { apiFetch, ApiError } from "@/lib/api";
 import type { Campaign, EmailDetailLevel, EmailTone, OutreachStrategy, ScraperConfig, ScrapersResponse, CampaignChannel, WhatsAppAccount, OutreachProfile } from "@/types";
 import { COUNTRIES, REGIONS_BY_COUNTRY, buildLocationString } from "./locationData";
 import { BUSINESS_CATEGORIES, ALL_BUSINESS_TYPES } from "./businessData";
+import { suggestKeywords } from "@/components/leadDatabase/keywordSuggestions";
 
 /* ─────────────────────────────────────────────────────────────────────────── */
 /*  Types                                                                       */
@@ -265,6 +267,33 @@ export function NewCampaignModal({
 
   /** The location string that goes to the API */
   const effectiveLocation = buildLocationString(countryName, regionName);
+
+  const keywordList = useMemo(
+    () => searchKeywords.split(",").map((k) => k.trim()).filter(Boolean),
+    [searchKeywords],
+  );
+
+  const keywordSuggestions = useMemo(
+    () => suggestKeywords(effectiveIndustry, keywordList),
+    [effectiveIndustry, keywordList],
+  );
+
+  function addSearchKeywords(raw: string | string[]) {
+    const incoming = (Array.isArray(raw) ? raw : raw.split(","))
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (!incoming.length) return;
+    const seen = new Set(keywordList.map((k) => k.toLowerCase()));
+    const next = [...keywordList];
+    for (const k of incoming) {
+      const key = k.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        next.push(k);
+      }
+    }
+    setSearchKeywords(next.join(", "));
+  }
 
   /* ── preview query ── */
   const queryPreview = useMemo(() => {
@@ -827,13 +856,39 @@ export function NewCampaignModal({
               hint="Comma-separated alternates used for campaign context and run snapshots."
               className="col-span-2"
             >
-              <Input
-                id="c-keywords"
-                className="h-10"
-                value={searchKeywords}
-                onChange={(e) => setSearchKeywords(e.target.value)}
-                placeholder="roof repair, metal roofing, commercial roofing"
-              />
+              <div className="space-y-2">
+                <Input
+                  id="c-keywords"
+                  className="h-10"
+                  value={searchKeywords}
+                  onChange={(e) => setSearchKeywords(e.target.value)}
+                  placeholder={keywordSuggestions[0] ? `e.g. ${keywordSuggestions.slice(0, 3).join(", ")}` : "Pick a business type above for suggestions"}
+                />
+                {keywordSuggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-ink-subtle">Suggestions:</span>
+                    {keywordSuggestions.map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => addSearchKeywords(k)}
+                        className="inline-flex items-center gap-1 rounded-full border border-line px-2.5 py-1 text-sm text-ink-muted transition-colors hover:border-accent hover:text-ink"
+                      >
+                        <Plus size={11} /> {k}
+                      </button>
+                    ))}
+                    {keywordSuggestions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => addSearchKeywords(keywordSuggestions)}
+                        className="text-xs text-accent hover:underline"
+                      >
+                        Add all
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </Field>
 
             {/* Lead count */}

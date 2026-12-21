@@ -15,12 +15,14 @@ import {
   scrapeQueue,
   pollScrapeQueue,
   ingestQueue,
-  qualifyQueue,
-  generateEmailQueue,
-  sendEmailQueue,
-  websiteCrawlQueue,
-  outreachGenerateQueue,
 } from "./queues";
+import {
+  enqueueEmailDelivery,
+  enqueueEmailDiscovery,
+  enqueueEmailGeneration,
+  enqueueQualification,
+  enqueueWhatsAppDraft,
+} from "./leadPipeline";
 
 const log = logger.child({ module: "orchestrator" });
 
@@ -48,19 +50,47 @@ const whatsappOn = (c: Pick<CampaignRow, "channel">) => c.channel === "WHATSAPP"
 const LEAD_ID = sql.raw('"leads"."id"');
 const NO_WA_DRAFT = sql`not exists (select 1 from outreach_messages om where om.lead_id = ${LEAD_ID} and om.channel = 'WHATSAPP')`;
 
-/** Qualified leads still waiting for a generated email and/or WhatsApp draft. */
+/** Qualified leads waiting for Stage 3 (Email Discovery) to complete. */
+const pendingDiscoveryCond = and(
+  eq(leads.scrapeStatus, "SCRAPED"),
+  eq(leads.qualificationStatus, "QUALIFIED"),
+  inArray(leads.emailDiscoveryStatus, ["PENDING", "IN_PROGRESS"])
+)!;
+
+/** Qualified + Email-Discovered leads still waiting for Stage 4 (AI Email Generation) and/or WhatsApp draft. */
 function pendingGenerateCond(c: Pick<CampaignRow, "channel">): SQL {
   const parts: SQL[] = [];
-  if (emailOn(c)) parts.push(and(eq(leads.emailStatus, "NOT_READY"), isNotNull(leads.email))!);
-  if (whatsappOn(c)) parts.push(and(isNotNull(leads.whatsapp), NO_WA_DRAFT)!);
-  return and(eq(leads.qualificationStatus, "QUALIFIED"), parts.length ? or(...parts) : sql`false`)!;
+  if (emailOn(c)) {
+    parts.push(
+      and(
+        eq(leads.emailDiscoveryStatus, "COMPLETED"),
+        inArray(leads.emailGenerationStatus, ["PENDING", "IN_PROGRESS"]),
+        eq(leads.emailStatus, "NOT_READY"),
+        isNotNull(leads.email)
+      )!
+    );
+  }
+  if (whatsappOn(c)) {
+    parts.push(and(eq(leads.emailDiscoveryStatus, "COMPLETED"), isNotNull(leads.whatsapp), NO_WA_DRAFT)!);
+  }
+  return and(
+    eq(leads.scrapeStatus, "SCRAPED"),
+    eq(leads.qualificationStatus, "QUALIFIED"),
+    parts.length ? or(...parts) : sql`false`
+  )!;
 }
 
-/** Emails that may go to the send queue now (approval required → only approved ones). */
+/** Emails that may go to the send queue now (Stages 1–4 completed; approval required → only approved ones). */
 function sendableEmailCond(c: Pick<CampaignRow, "requireApproval">): SQL {
-  return or(
-    inArray(leads.emailStatus, ["QUEUED", "SENDING"]),
-    and(eq(leads.emailStatus, "READY"), c.requireApproval ? eq(leads.emailReview, "APPROVED") : undefined)
+  return and(
+    eq(leads.scrapeStatus, "SCRAPED"),
+    eq(leads.qualificationStatus, "QUALIFIED"),
+    eq(leads.emailDiscoveryStatus, "COMPLETED"),
+    eq(leads.emailGenerationStatus, "COMPLETED"),
+    or(
+      inArray(leads.emailStatus, ["QUEUED", "SENDING"]),
+      and(eq(leads.emailStatus, "READY"), c.requireApproval ? eq(leads.emailReview, "APPROVED") : undefined)
+    )!
   )!;
 }
 
@@ -124,63 +154,73 @@ export async function enqueueCurrentStage(campaignId: string, campaignRunId?: st
       break;
     }
     case "QUALIFYING": {
-      // ANALYZING is included: a lead can be left stuck there if a worker
-      // crashed mid-job, so resume must pick those back up too.
-      const pending = await db
+      // Stage 2: Qualify leads that completed Stage 1 (Scraping).
+      // ANALYZING is included for crash-resume recovery.
+      const pendingQualify = await db
         .select({ id: leads.id })
         .from(leads)
         .where(
           and(
             eq(leads.campaignId, campaignId),
             runId ? eq(leads.campaignRunId, runId) : undefined,
+            eq(leads.scrapeStatus, "SCRAPED"),
             inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"])
           )
         );
-      for (const lead of pending) {
-        await qualifyQueue.add(
-          "qualify",
-          { campaignId, campaignRunId: runId, leadId: lead.id },
-          { jobId: `qualify-${lead.id}-${runId ?? "legacy"}` }
-        );
+      for (const lead of pendingQualify) {
+        await enqueueQualification(campaignId, runId, lead.id);
       }
-      log.info({ campaignId, count: pending.length }, "enqueued qualify jobs");
-      // Nothing to do in this stage (e.g. every lead failed earlier): no job
-      // will ever finish to trigger the advance, so advance now.
-      if (pending.length === 0) await maybeAdvanceCampaign(campaignId);
+
+      // Resume any qualified leads still pending Stage 3 (Email Discovery).
+      const pendingDiscovery = await db
+        .select({ id: leads.id })
+        .from(leads)
+        .where(
+          and(
+            eq(leads.campaignId, campaignId),
+            runId ? eq(leads.campaignRunId, runId) : undefined,
+            pendingDiscoveryCond
+          )
+        );
+      for (const lead of pendingDiscovery) {
+        await enqueueEmailDiscovery(campaignId, runId, lead.id);
+      }
+
+      log.info(
+        { campaignId, pendingQualify: pendingQualify.length, pendingDiscovery: pendingDiscovery.length },
+        "enqueued qualify / email-discovery jobs"
+      );
+      if (pendingQualify.length === 0 && pendingDiscovery.length === 0) await maybeAdvanceCampaign(campaignId);
       break;
     }
     case "GENERATING_EMAILS": {
+      // Resume strictly from each lead's earliest incomplete stage (never skip ahead).
       const pending = await db
-        .select({ id: leads.id, email: leads.email, emailStatus: leads.emailStatus, whatsapp: leads.whatsapp, noDraft: sql<boolean>`${NO_WA_DRAFT}` })
+        .select({
+          id: leads.id,
+          email: leads.email,
+          emailStatus: leads.emailStatus,
+          emailDiscoveryStatus: leads.emailDiscoveryStatus,
+          emailGenerationStatus: leads.emailGenerationStatus,
+          whatsapp: leads.whatsapp,
+          noDraft: sql<boolean>`${NO_WA_DRAFT}`,
+        })
         .from(leads)
         .where(and(eq(leads.campaignId, campaignId), runId ? eq(leads.campaignRunId, runId) : undefined, pendingGenerateCond(campaign)));
       for (const lead of pending) {
-        if (emailOn(campaign) && lead.email && lead.emailStatus === "NOT_READY") {
-          await generateEmailQueue.add(
-            "generate",
-            { campaignId, campaignRunId: runId, leadId: lead.id },
-            { jobId: `generate-${lead.id}-${runId ?? "legacy"}` }
-          );
+        if (emailOn(campaign) && lead.email && lead.emailDiscoveryStatus === "COMPLETED" && lead.emailStatus === "NOT_READY") {
+          await enqueueEmailGeneration(campaignId, runId, lead.id);
         }
-        if (whatsappOn(campaign) && lead.whatsapp && lead.noDraft) {
+        if (whatsappOn(campaign) && lead.whatsapp && lead.emailDiscoveryStatus === "COMPLETED" && lead.noDraft) {
           // Drafts only: WhatsApp messages are sent after review, never automatically.
-          await outreachGenerateQueue.add(
-            "whatsapp",
-            { campaignId, campaignRunId: runId, leadId: lead.id, channel: "WHATSAPP" },
-            { jobId: `wa-draft-${lead.id}-${runId ?? "legacy"}` }
-          );
+          await enqueueWhatsAppDraft(campaignId, runId, lead.id);
         }
       }
       log.info({ campaignId, count: pending.length }, "enqueued email-generation jobs");
-      // Nothing to do in this stage (e.g. every lead failed earlier): no job
-      // will ever finish to trigger the advance, so advance now.
       if (pending.length === 0) await maybeAdvanceCampaign(campaignId);
       break;
     }
     case "SENDING": {
-      // READY/QUEUED/SENDING all get re-picked up on resume; sendWorker
-      // itself checks EmailEvent history before ever re-sending a lead
-      // that was stuck mid-flight, so this is safe to re-enqueue broadly.
       const pending = await db
         .select({ id: leads.id })
         .from(leads)
@@ -193,15 +233,9 @@ export async function enqueueCurrentStage(campaignId: string, campaignRunId?: st
         );
       for (const lead of pending) {
         await db.update(leads).set({ emailStatus: "QUEUED" }).where(eq(leads.id, lead.id));
-        await sendEmailQueue.add(
-          "send",
-          { campaignId, campaignRunId: runId, leadId: lead.id },
-          { jobId: `send-${lead.id}-${runId ?? "legacy"}` }
-        );
+        await enqueueEmailDelivery(campaignId, runId, lead.id);
       }
       log.info({ campaignId, count: pending.length }, "enqueued send jobs");
-      // Nothing to do in this stage (e.g. every lead failed earlier, or the
-      // rest waits for review): check whether the campaign is finished.
       if (pending.length === 0) await maybeAdvanceCampaign(campaignId);
       break;
     }
@@ -211,11 +245,9 @@ export async function enqueueCurrentStage(campaignId: string, campaignRunId?: st
 }
 
 /**
- * Search-capture campaigns have no scrape stage: leads arrive from Chrome
- * extension captures, then each lead's website is crawled. SCRAPING is
- * normalized to ENRICHING, and ENRICHING (re-)enqueues crawls for every lead
- * still PENDING — the same idempotent "derive work from the DB" model the
- * rest of the pipeline uses, so it doubles as crash recovery.
+ * Manual-discovery campaigns (search_capture / lead_database) do NOT crawl
+ * websites during ENRICHING. Crawling / Email Discovery runs strictly in
+ * Stage 3 AFTER each lead completes Stage 2 (Qualification).
  */
 async function enqueueSearchCaptureStage(campaign: NonNullable<Awaited<ReturnType<typeof getCampaign>>>, runId: string | null) {
   if (campaign.status === "SCRAPING") {
@@ -224,19 +256,12 @@ async function enqueueSearchCaptureStage(campaign: NonNullable<Awaited<ReturnTyp
     campaign.status = "ENRICHING";
   }
   if (campaign.status !== "ENRICHING") return;
-  const pending = await db
-    .select({ id: leads.id })
-    .from(leads)
-    .where(and(eq(leads.campaignId, campaign.id), runId ? eq(leads.campaignRunId, runId) : undefined, eq(leads.scrapeStatus, "PENDING")));
-  for (const lead of pending) {
-    await websiteCrawlQueue.add("crawl", { campaignId: campaign.id, campaignRunId: runId, leadId: lead.id }, { jobId: `crawl-${lead.id}` });
-  }
-  log.info({ campaignId: campaign.id, count: pending.length }, "enqueued website crawl jobs");
-  if (pending.length === 0) await maybeAdvanceCampaign(campaign.id);
+  await maybeAdvanceCampaign(campaign.id);
 }
 
-/** Call after every qualify/generate/send job completes to see whether the
- * campaign's current stage is fully drained and it should advance. */
+/** Call after every stage completes to see whether the campaign's current
+ * aggregate stage is fully drained and should advance. Individual leads move
+ * strictly sequentially (1 -> 2 -> 3 -> 4 -> 5) via leadPipeline handoffs. */
 export async function maybeAdvanceCampaign(campaignId: string) {
   const campaign = await getCampaign(campaignId);
   if (!campaign) return;
@@ -246,24 +271,27 @@ export async function maybeAdvanceCampaign(campaignId: string) {
   if (campaign.status === "ENRICHING" && isManualDiscovery(campaign.discoveryMode)) {
     // A Lead Discovery job is still filling this run: wait for it (it calls back when it finishes).
     if (campaign.discoveryMode === "lead_database" && (await campaignDiscoveryActive(campaignId, campaignRunId))) return;
-    const remaining = await countLeads(campaignId, campaignRunId, eq(leads.scrapeStatus, "PENDING"));
-    if (remaining === 0) {
-      await db.update(campaigns).set({ status: "QUALIFYING", updatedAt: new Date() }).where(eq(campaigns.id, campaignId));
-      await markRunStatus(campaignRunId, "QUALIFYING");
-      await syncCampaignRunStats(campaignRunId);
-      await recordLeadEvent({ campaignId, campaignRunId, status: "Searching", message: "Website crawling finished; qualifying leads" });
-      await enqueueCurrentStage(campaignId, campaignRunId);
-    }
+    await db.update(campaigns).set({ status: "QUALIFYING", updatedAt: new Date() }).where(eq(campaigns.id, campaignId));
+    await markRunStatus(campaignRunId, "QUALIFYING");
+    await syncCampaignRunStats(campaignRunId);
+    await recordLeadEvent({
+      campaignId,
+      campaignRunId,
+      status: "Searching",
+      message: "Lead scraping finished; starting sequential Qualification → Email Discovery → AI Email → Delivery",
+    });
+    await enqueueCurrentStage(campaignId, campaignRunId);
     return;
   }
 
   if (campaign.status === "QUALIFYING") {
-    const remaining = await countLeads(
+    const remainingQualify = await countLeads(
       campaignId,
       campaignRunId,
-      inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"])
+      and(eq(leads.scrapeStatus, "SCRAPED"), inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"]))
     );
-    if (remaining === 0) {
+    const remainingDiscovery = await countLeads(campaignId, campaignRunId, pendingDiscoveryCond);
+    if (remainingQualify === 0 && remainingDiscovery === 0) {
       const qualifiedCount = await countLeads(campaignId, campaignRunId, eq(leads.qualificationStatus, "QUALIFIED"));
       await db
         .update(campaigns)
@@ -276,7 +304,7 @@ export async function maybeAdvanceCampaign(campaignId: string) {
         campaignId,
         campaignRunId,
         status: "Generating Email",
-        message: `Generating emails for ${qualifiedCount} qualified leads`,
+        message: `Qualification and Email Discovery completed (${qualifiedCount} qualified); finishing AI Email generation`,
       });
       await enqueueCurrentStage(campaignId, campaignRunId);
     }
@@ -464,13 +492,12 @@ async function inferAndSetStage(campaignId: string) {
   let status = campaign.status;
   if ((status === "PAUSED" || status === "DRAFT") && isManualDiscovery(campaign.discoveryMode)) {
     const runId = campaign.currentCampaignRunId;
-    const pendingCrawl = await countLeads(campaignId, runId, eq(leads.scrapeStatus, "PENDING"));
-    const pendingQualify = await countLeads(campaignId, runId, inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"]));
+    const pendingQualify = await countLeads(campaignId, runId, and(eq(leads.scrapeStatus, "SCRAPED"), inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"])));
+    const pendingDiscovery = await countLeads(campaignId, runId, pendingDiscoveryCond);
     const pendingGenerate = await countLeads(campaignId, runId, pendingGenerateCond(campaign));
     const pendingSend =
       (emailOn(campaign) ? await countLeads(campaignId, runId, unfinishedEmailCond) : 0) + (whatsappOn(campaign) ? await countPendingWhatsApp(campaignId) : 0);
-    if (pendingCrawl > 0) status = "ENRICHING";
-    else if (pendingQualify > 0) status = "QUALIFYING";
+    if (pendingQualify > 0 || pendingDiscovery > 0) status = "QUALIFYING";
     else if (pendingGenerate > 0) status = "GENERATING_EMAILS";
     else if (pendingSend > 0) status = "SENDING";
     else status = "ENRICHING"; // nothing pending: ENRICHING advances on its own
@@ -485,14 +512,16 @@ async function inferAndSetStage(campaignId: string) {
         campaign.currentCampaignRunId,
         and(
           campaign.currentCampaignRunId ? eq(leads.campaignRunId, campaign.currentCampaignRunId) : undefined,
+          eq(leads.scrapeStatus, "SCRAPED"),
           inArray(leads.qualificationStatus, ["PENDING", "ANALYZING"])
         )
       );
+      const pendingDiscovery = await countLeads(campaignId, campaign.currentCampaignRunId, pendingDiscoveryCond);
       const pendingGenerate = await countLeads(campaignId, campaign.currentCampaignRunId, pendingGenerateCond(campaign));
       const pendingSend =
         (emailOn(campaign) ? await countLeads(campaignId, campaign.currentCampaignRunId, unfinishedEmailCond) : 0) +
         (whatsappOn(campaign) ? await countPendingWhatsApp(campaignId) : 0);
-      if (pendingQualify > 0) status = "QUALIFYING";
+      if (pendingQualify > 0 || pendingDiscovery > 0) status = "QUALIFYING";
       else if (pendingGenerate > 0) status = "GENERATING_EMAILS";
       else if (pendingSend > 0) status = "SENDING";
       else status = "ENRICHING"; // dataset not fully ingested yet

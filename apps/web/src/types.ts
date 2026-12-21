@@ -235,6 +235,18 @@ export interface Lead {
     | null;
   scrapeStatus: string;
   qualificationStatus: string;
+  emailDiscoveryStatus: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "FAILED";
+  emailDiscoveryCompletedAt: string | null;
+  emailDiscoveryError: string | null;
+  emailGenerationStatus: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "FAILED";
+  emailGenerationError: string | null;
+  pipelineCurrentStage:
+    | "SCRAPING"
+    | "QUALIFICATION"
+    | "EMAIL_DISCOVERY"
+    | "EMAIL_GENERATION"
+    | "EMAIL_DELIVERY"
+    | null;
   websiteOpportunityScore: number | null;
   websiteIssues: string[] | null;
   websiteAnalysis: WebsiteAnalysis | null;

@@ -3,7 +3,13 @@ import { eq, and, gte, ilike, or, sql, desc, inArray, isNotNull, isNull } from "
 import { db } from "../db/client";
 import { leads, campaigns, suppressionEntries, leadEvents } from "../db/schema";
 import { leadFilterSchema, globalLeadFilterSchema } from "@leadgen/shared";
-import { qualifyQueue, generateEmailQueue } from "../queues/queues";
+import {
+  canRunEmailDelivery,
+  enqueueEmailDiscovery,
+  enqueueEmailGeneration,
+  enqueueQualification,
+  withLeadLock,
+} from "../queues/leadPipeline";
 import { sendLeadEmail } from "../email/send";
 import { maybeAdvanceCampaign } from "../queues/orchestrator";
 import { logger } from "../lib/logger";
@@ -122,25 +128,61 @@ leadsRouter.get("/:id/events", async (req, res) => {
 leadsRouter.post("/:id/analyze", async (req, res) => {
   const [lead] = await db.select().from(leads).where(eq(leads.id, req.params.id));
   if (!lead) return res.status(404).json({ error: "not found" });
-  await db.update(leads).set({ qualificationStatus: "PENDING", lastError: null, updatedAt: new Date() }).where(eq(leads.id, lead.id));
-  await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Searching", message: `Manual analyze queued for ${lead.companyName}` });
-  await qualifyQueue.add(
-    "qualify",
-    { campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id },
-    { jobId: `qualify-${lead.id}-${lead.campaignRunId ?? "legacy"}-manual-${Date.now()}` }
-  );
+  if (lead.scrapeStatus !== "SCRAPED") {
+    return res.status(409).json({ error: `Stage 1 (Lead Scraping) must complete first (current: ${lead.scrapeStatus})` });
+  }
+  // Restarting Qualification resets all downstream stages so they execute strictly in sequence.
+  await db
+    .update(leads)
+    .set({
+      qualificationStatus: "PENDING",
+      emailDiscoveryStatus: "PENDING",
+      emailDiscoveryCompletedAt: null,
+      emailDiscoveryError: null,
+      emailGenerationStatus: "PENDING",
+      emailGenerationError: null,
+      emailStatus: "NOT_READY",
+      emailSubject: null,
+      emailBody: null,
+      emailPlainTextBody: null,
+      emailHtmlBody: null,
+      emailGeneratedAt: null,
+      emailReview: null,
+      emailReviewedAt: null,
+      emailReviewedBy: null,
+      pipelineCurrentStage: null,
+      lastError: null,
+      failureStage: null,
+      updatedAt: new Date(),
+    })
+    .where(eq(leads.id, lead.id));
+  await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Searching", message: `Manual qualification queued for ${lead.companyName}` });
+  await enqueueQualification(lead.campaignId, lead.campaignRunId, lead.id, `manual-${Date.now()}`);
   res.json({ ok: true });
 });
 
 leadsRouter.post("/:id/generate-email", async (req, res) => {
   const [lead] = await db.select().from(leads).where(eq(leads.id, req.params.id));
   if (!lead) return res.status(404).json({ error: "not found" });
-  if (!lead.email) return res.status(400).json({ error: "lead has no email address" });
+  if (lead.qualificationStatus !== "QUALIFIED") {
+    return res.status(409).json({ error: `Stage 2 (Qualification) must complete successfully first (current: ${lead.qualificationStatus})` });
+  }
+  if (lead.emailDiscoveryStatus !== "COMPLETED") {
+    return res.status(409).json({ error: `Stage 3 (Email Discovery) must complete successfully first (current: ${lead.emailDiscoveryStatus})` });
+  }
+  if (!lead.email) return res.status(400).json({ error: "lead has no discovered email address" });
   await db
     .update(leads)
     .set({
+      emailGenerationStatus: "PENDING",
+      emailGenerationError: null,
       emailStatus: "NOT_READY",
+      emailReview: null,
+      emailReviewedAt: null,
+      emailReviewedBy: null,
+      pipelineCurrentStage: null,
       lastError: null,
+      failureStage: null,
       emailError: null,
       emailErrorCode: null,
       smtpResponse: null,
@@ -158,25 +200,41 @@ leadsRouter.post("/:id/generate-email", async (req, res) => {
     })
     .where(eq(leads.id, lead.id));
   await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Generating Email", message: `Manual email generation queued for ${lead.companyName}` });
-  await generateEmailQueue.add(
-    "generate",
-    { campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id },
-    { jobId: `generate-${lead.id}-${lead.campaignRunId ?? "legacy"}-manual-${Date.now()}` }
-  );
+  await enqueueEmailGeneration(lead.campaignId, lead.campaignRunId, lead.id, { suffix: `manual-${Date.now()}` });
   res.json({ ok: true });
 });
 
 leadsRouter.post("/:id/send-email", async (req, res) => {
   const [lead] = await db.select().from(leads).where(eq(leads.id, req.params.id));
   if (!lead) return res.status(404).json({ error: "not found" });
-  if (lead.emailStatus !== "READY" && lead.emailStatus !== "FAILED") {
-    return res.status(400).json({ error: `email is not ready to send (status: ${lead.emailStatus})` });
+  const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, lead.campaignId));
+  if (!campaign) return res.status(404).json({ error: "campaign not found" });
+
+  // Allow retrying a FAILED delivery only if prior stages all completed.
+  if (lead.emailStatus === "FAILED") {
+    if (lead.qualificationStatus !== "QUALIFIED" || lead.emailDiscoveryStatus !== "COMPLETED" || lead.emailGenerationStatus !== "COMPLETED" || !lead.emailSubject || !lead.emailBody) {
+      return res.status(409).json({ error: "prior pipeline stages (Qualification, Email Discovery, AI Email Generation) must complete successfully first" });
+    }
+  } else {
+    const gate = canRunEmailDelivery(lead, { ...campaign, requireApproval: false });
+    if (!gate.ok) return res.status(409).json({ error: gate.reason });
   }
+
   log.info({ tag: "[EMAIL]", leadId: lead.id, to: lead.email }, "Manual send requested");
-  const outcome = await sendLeadEmail(lead.id);
+  const lock = await withLeadLock(lead.id, "EMAIL_DELIVERY", async () => {
+    await db.update(leads).set({ emailStatus: "SENDING", pipelineCurrentStage: "EMAIL_DELIVERY", updatedAt: new Date() }).where(eq(leads.id, lead.id));
+    try {
+      return await sendLeadEmail(lead.id);
+    } finally {
+      await db.update(leads).set({ pipelineCurrentStage: null, updatedAt: new Date() }).where(eq(leads.id, lead.id));
+    }
+  });
+  if (!lock.acquired) {
+    return res.status(409).json({ error: "another pipeline stage is currently running for this lead" });
+  }
   await syncCampaignRunStats(lead.campaignRunId);
   await maybeAdvanceCampaign(lead.campaignId);
-  res.json({ outcome });
+  res.json({ outcome: lock.value });
 });
 
 leadsRouter.post("/:id/retry", async (req, res) => {
@@ -184,52 +242,104 @@ leadsRouter.post("/:id/retry", async (req, res) => {
   if (!lead) return res.status(404).json({ error: "not found" });
 
   if (lead.qualificationStatus === "FAILED") {
-    await db.update(leads).set({ qualificationStatus: "PENDING", lastError: null, updatedAt: new Date() }).where(eq(leads.id, lead.id));
-    await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Searching", message: `Retry queued analysis for ${lead.companyName}` });
-    await qualifyQueue.add(
-      "qualify",
-      { campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id },
-      { jobId: `qualify-${lead.id}-${lead.campaignRunId ?? "legacy"}-retry-${Date.now()}` }
-    );
+    await db
+      .update(leads)
+      .set({
+        qualificationStatus: "PENDING",
+        emailDiscoveryStatus: "PENDING",
+        emailDiscoveryCompletedAt: null,
+        emailDiscoveryError: null,
+        emailGenerationStatus: "PENDING",
+        emailGenerationError: null,
+        emailStatus: "NOT_READY",
+        pipelineCurrentStage: null,
+        lastError: null,
+        failureStage: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(leads.id, lead.id));
+    await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Searching", message: `Retry queued Qualification for ${lead.companyName}` });
+    await enqueueQualification(lead.campaignId, lead.campaignRunId, lead.id, `retry-${Date.now()}`);
     return res.json({ ok: true, retried: "qualification" });
   }
 
-  if (lead.emailStatus === "FAILED") {
-    if (!lead.emailSubject || !lead.emailBody) {
-      await db
-        .update(leads)
-        .set({
-          emailStatus: "NOT_READY",
-          lastError: null,
-          emailError: null,
-          emailErrorCode: null,
-          smtpResponse: null,
-          emailFailedAt: null,
-          emailPlainTextBody: null,
-          emailHtmlBody: null,
-          pitchType: null,
-          primaryOpportunity: null,
-          secondaryOpportunity: null,
-          emailVariant: null,
-          aiModel: null,
-          emailGeneratedAt: null,
-          generationMetadata: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(leads.id, lead.id));
-      await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Generating Email", message: `Retry queued email generation for ${lead.companyName}` });
-      await generateEmailQueue.add(
-        "generate",
-        { campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, sendAfterGenerate: true },
-        { jobId: `generate-${lead.id}-${lead.campaignRunId ?? "legacy"}-retry-${Date.now()}` }
-      );
-      return res.json({ ok: true, retried: "email_generation_then_send" });
+  if (lead.emailDiscoveryStatus === "FAILED") {
+    if (lead.qualificationStatus !== "QUALIFIED") {
+      return res.status(409).json({ error: `Stage 2 (Qualification) must complete successfully first (current: ${lead.qualificationStatus})` });
     }
+    await db
+      .update(leads)
+      .set({
+        emailDiscoveryStatus: "PENDING",
+        emailDiscoveryCompletedAt: null,
+        emailDiscoveryError: null,
+        emailGenerationStatus: "PENDING",
+        emailGenerationError: null,
+        emailStatus: "NOT_READY",
+        pipelineCurrentStage: null,
+        lastError: null,
+        failureStage: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(leads.id, lead.id));
+    await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Searching", message: `Retry queued Email Discovery for ${lead.companyName}` });
+    await enqueueEmailDiscovery(lead.campaignId, lead.campaignRunId, lead.id, `retry-${Date.now()}`);
+    return res.json({ ok: true, retried: "email_discovery" });
+  }
+
+  if (lead.emailGenerationStatus === "FAILED" || (lead.emailStatus === "FAILED" && (!lead.emailSubject || !lead.emailBody))) {
+    if (lead.qualificationStatus !== "QUALIFIED" || lead.emailDiscoveryStatus !== "COMPLETED") {
+      return res.status(409).json({ error: "Stages 1–3 (Scraping, Qualification, Email Discovery) must complete successfully first" });
+    }
+    await db
+      .update(leads)
+      .set({
+        emailGenerationStatus: "PENDING",
+        emailGenerationError: null,
+        emailStatus: "NOT_READY",
+        emailReview: null,
+        emailReviewedAt: null,
+        emailReviewedBy: null,
+        pipelineCurrentStage: null,
+        lastError: null,
+        failureStage: null,
+        emailError: null,
+        emailErrorCode: null,
+        smtpResponse: null,
+        emailFailedAt: null,
+        emailPlainTextBody: null,
+        emailHtmlBody: null,
+        pitchType: null,
+        primaryOpportunity: null,
+        secondaryOpportunity: null,
+        emailVariant: null,
+        aiModel: null,
+        emailGeneratedAt: null,
+        generationMetadata: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(leads.id, lead.id));
+    await recordLeadEvent({ campaignId: lead.campaignId, campaignRunId: lead.campaignRunId, leadId: lead.id, status: "Generating Email", message: `Retry queued AI Email Generation for ${lead.companyName}` });
+    await enqueueEmailGeneration(lead.campaignId, lead.campaignRunId, lead.id, { sendAfterGenerate: true, suffix: `retry-${Date.now()}` });
+    return res.json({ ok: true, retried: "email_generation_then_send" });
+  }
+
+  if (lead.emailStatus === "FAILED") {
     log.info({ tag: "[EMAIL]", leadId: lead.id, to: lead.email }, "Retry send requested");
-    const outcome = await sendLeadEmail(lead.id);
+    const lock = await withLeadLock(lead.id, "EMAIL_DELIVERY", async () => {
+      await db.update(leads).set({ emailStatus: "SENDING", pipelineCurrentStage: "EMAIL_DELIVERY", updatedAt: new Date() }).where(eq(leads.id, lead.id));
+      try {
+        return await sendLeadEmail(lead.id);
+      } finally {
+        await db.update(leads).set({ pipelineCurrentStage: null, updatedAt: new Date() }).where(eq(leads.id, lead.id));
+      }
+    });
+    if (!lock.acquired) {
+      return res.status(409).json({ error: "another pipeline stage is currently running for this lead" });
+    }
     await syncCampaignRunStats(lead.campaignRunId);
     await maybeAdvanceCampaign(lead.campaignId);
-    return res.json({ ok: true, retried: "send", outcome });
+    return res.json({ ok: true, retried: "send", outcome: lock.value });
   }
 
   return res.status(400).json({ error: "lead is not in a FAILED state" });

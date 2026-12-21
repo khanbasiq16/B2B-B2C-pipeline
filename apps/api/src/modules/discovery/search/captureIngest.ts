@@ -5,7 +5,6 @@ import { advertisingEvidence, businessSources, campaigns, discoveryCaptures, lea
 import { logger } from "../../../lib/logger";
 import { ensureCampaignRun } from "../../../services/campaignRuns";
 import { recordLeadEvent } from "../../../services/leadEvents";
-import { websiteCrawlQueue } from "../../../queues/queues";
 import { parseGoogleSerp } from "./serpParser";
 import { candidatesFromSerp, type SearchCandidate } from "./candidates";
 
@@ -72,7 +71,11 @@ async function upsertLead(
       sourceScraper: "Google Search capture",
       sourceRunId: source.runId,
       leadSources: [source],
-      scrapeStatus: "PENDING",
+      scrapeStatus: "SCRAPED",
+      qualificationStatus: "PENDING",
+      emailDiscoveryStatus: "PENDING",
+      emailGenerationStatus: "PENDING",
+      emailStatus: "NOT_READY",
     })
     .onConflictDoNothing({ target: [leads.campaignId, leads.domain] })
     .returning();
@@ -276,15 +279,9 @@ export async function ingestSearchCapture(input: {
     payload: { captureId: capture.id },
   });
 
-  // Crawling starts right away; the crawl worker itself defers while paused.
-  for (const leadId of newLeadIds) {
-    await websiteCrawlQueue.add(
-      "crawl",
-      { campaignId: campaign.id, campaignRunId: run.id, leadId },
-      { jobId: `crawl-${leadId}` }
-    );
-  }
-
+  // Strict sequential pipeline: captured leads are NOT crawled for email
+  // discovery before Qualification. Stage 2 (Qualification) runs first when
+  // the campaign starts, then hands off to Stage 3 (Email Discovery).
   log.info({ campaignId: campaign.id, captureId: capture.id, created, merged, skipped, verified }, "search capture ingested");
   return {
     captureId: capture.id,

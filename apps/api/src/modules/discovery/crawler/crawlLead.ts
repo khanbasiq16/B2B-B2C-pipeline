@@ -51,15 +51,21 @@ export async function withDomainLock<T>(domain: string, ttlMs: number, fn: () =>
   }
 }
 
-export async function crawlLead(leadId: string): Promise<CrawlResult | null> {
+export async function crawlLead(
+  leadId: string,
+  options: { updateScrapeStatus?: boolean } = {}
+): Promise<CrawlResult | null> {
+  const updateScrapeStatus = options.updateScrapeStatus ?? true;
   const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
   if (!lead) return null;
-  if (lead.scrapeStatus !== "PENDING") return null; // already crawled (idempotent re-run)
+  if (updateScrapeStatus && lead.scrapeStatus !== "PENDING") return null; // already crawled (idempotent re-run)
   if (!lead.website || !lead.domain) {
-    await db
-      .update(leads)
-      .set({ scrapeStatus: "FAILED", lastError: "no website to crawl", updatedAt: new Date() })
-      .where(eq(leads.id, leadId));
+    if (updateScrapeStatus) {
+      await db
+        .update(leads)
+        .set({ scrapeStatus: "FAILED", lastError: "no website to crawl", updatedAt: new Date() })
+        .where(eq(leads.id, leadId));
+    }
     return null;
   }
 
@@ -143,23 +149,25 @@ export async function crawlLead(leadId: string): Promise<CrawlResult | null> {
       .update(leads)
       .set({
         ...fields,
-        scrapeStatus: ok ? "SCRAPED" : "FAILED",
+        ...(updateScrapeStatus ? { scrapeStatus: ok ? "SCRAPED" : "FAILED" } : {}),
         lastError: ok ? lead.lastError : `Website crawl: ${result.error ?? result.status}`,
         updatedAt: new Date(),
       })
       .where(eq(leads.id, leadId));
 
-    const email = fields.email ?? lead.email;
-    await recordLeadEvent({
-      campaignId: lead.campaignId,
-      campaignRunId: lead.campaignRunId,
-      leadId,
-      status: email ? "Email Found" : ok ? "Email Missing" : "Error",
-      message: ok
-        ? `Crawled ${result.pages.length} page(s) of ${lead.domain}: ${result.emails.length} email(s), ${result.phones.length} phone(s)${email ? ` — using ${email}` : ""}`
-        : `Crawl of ${lead.domain} ${result.status === "BLOCKED_BY_ROBOTS" ? "blocked by robots.txt" : "failed"}: ${result.error ?? ""}`,
-      payload: { crawlId: crawl.id, pages: result.pages.length, status: result.status },
-    });
+    if (updateScrapeStatus) {
+      const email = fields.email ?? lead.email;
+      await recordLeadEvent({
+        campaignId: lead.campaignId,
+        campaignRunId: lead.campaignRunId,
+        leadId,
+        status: email ? "Email Found" : ok ? "Email Missing" : "Error",
+        message: ok
+          ? `Crawled ${result.pages.length} page(s) of ${lead.domain}: ${result.emails.length} email(s), ${result.phones.length} phone(s)${email ? ` — using ${email}` : ""}`
+          : `Crawl of ${lead.domain} ${result.status === "BLOCKED_BY_ROBOTS" ? "blocked by robots.txt" : "failed"}: ${result.error ?? ""}`,
+        payload: { crawlId: crawl.id, pages: result.pages.length, status: result.status },
+      });
+    }
     log.info({ leadId, domain: lead.domain, status: result.status, pages: result.pages.length, emails: result.emails.length }, "website crawled");
 
     // Same business behind a different domain? Failures here must not fail the crawl.

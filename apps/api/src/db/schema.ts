@@ -278,6 +278,20 @@ export const leads = pgTable(
     qualificationStatus: qualificationStatusEnum("qualification_status")
       .notNull()
       .default("PENDING"),
+    emailDiscoveryStatus: text("email_discovery_status")
+      .notNull()
+      .default("PENDING")
+      .$type<"PENDING" | "IN_PROGRESS" | "COMPLETED" | "FAILED">(),
+    emailDiscoveryCompletedAt: timestamp("email_discovery_completed_at", { withTimezone: true }),
+    emailDiscoveryError: text("email_discovery_error"),
+    emailGenerationStatus: text("email_generation_status")
+      .notNull()
+      .default("PENDING")
+      .$type<"PENDING" | "IN_PROGRESS" | "COMPLETED" | "FAILED">(),
+    emailGenerationError: text("email_generation_error"),
+    pipelineCurrentStage: text("pipeline_current_stage").$type<
+      "SCRAPING" | "QUALIFICATION" | "EMAIL_DISCOVERY" | "EMAIL_GENERATION" | "EMAIL_DELIVERY" | null
+    >(),
     websiteOpportunityScore: integer("website_opportunity_score"),
     websiteIssues: jsonb("website_issues").$type<string[]>(),
     websiteAnalysis: jsonb("website_analysis").$type<Record<string, unknown>>(),
@@ -337,6 +351,8 @@ export const leads = pgTable(
     emailIdx: index("leads_email_idx").on(table.email),
     domainIdx: index("leads_domain_idx").on(table.domain),
     qualificationIdx: index("leads_qualification_idx").on(table.qualificationStatus),
+    emailDiscoveryStatusIdx: index("leads_email_discovery_status_idx").on(table.emailDiscoveryStatus),
+    emailGenerationStatusIdx: index("leads_email_generation_status_idx").on(table.emailGenerationStatus),
     emailStatusIdx: index("leads_email_status_idx").on(table.emailStatus),
     scoreIdx: index("leads_score_idx").on(table.websiteOpportunityScore),
   })

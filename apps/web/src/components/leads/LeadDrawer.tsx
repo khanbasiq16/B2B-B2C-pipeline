@@ -589,45 +589,78 @@ interface TimelineStep {
   state: "done" | "failed" | "pending";
 }
 
-/** Milestones derived from the lead's own stored columns — no invented steps. */
+/** Strict sequential pipeline milestones derived purely from backend status columns. */
 function derivedTimeline(lead: Lead): TimelineStep[] {
+  const scrapeDone = lead.scrapeStatus === "SCRAPED";
+  const qualDone = scrapeDone && lead.qualificationStatus === "QUALIFIED";
+  const discoveryDone = qualDone && lead.emailDiscoveryStatus === "COMPLETED";
+  const genDone = discoveryDone && lead.emailGenerationStatus === "COMPLETED";
+
   const steps: TimelineStep[] = [
-    { label: "Lead scraped", at: lead.createdAt, state: "done" },
+    {
+      label: "Lead Scraped",
+      detail: scrapeDone ? "Completed" : lead.scrapeStatus === "FAILED" ? (lead.lastError ?? "Failed") : "In progress",
+      at: scrapeDone ? lead.createdAt : null,
+      state: scrapeDone ? "done" : lead.scrapeStatus === "FAILED" ? "failed" : "pending",
+    },
   ];
 
-  if (lead.qualificationStatus === "QUALIFIED") {
+  // Stage 2: Qualification
+  if (qualDone) {
     steps.push({
-      label: "Lead qualified",
-      detail: lead.websiteOpportunityScore != null ? `Score ${lead.websiteOpportunityScore}/10` : null,
+      label: "Qualification",
+      detail: lead.websiteOpportunityScore != null ? `Completed · Score ${lead.websiteOpportunityScore}/10` : "Completed",
       state: "done",
     });
-  } else if (lead.qualificationStatus === "DISQUALIFIED") {
-    steps.push({ label: "Lead disqualified", detail: lead.email ? null : "No email address found", state: "failed" });
-  } else if (lead.qualificationStatus === "FAILED") {
-    steps.push({ label: "Qualification failed", detail: lead.lastError, state: "failed" });
+  } else if (lead.qualificationStatus === "DISQUALIFIED" || lead.qualificationStatus === "FAILED") {
+    steps.push({ label: "Qualification", detail: lead.lastError ?? "Failed", state: "failed" });
+  } else if (scrapeDone && lead.qualificationStatus === "ANALYZING") {
+    steps.push({ label: "Qualification", detail: "In progress", state: "pending" });
   } else {
-    steps.push({ label: "Qualification pending", state: "pending" });
+    steps.push({ label: "Qualification", detail: "Pending", state: "pending" });
   }
 
-  if (lead.email) {
-    steps.push({ label: "Email discovered", detail: lead.email, state: "done" });
-  }
-  if (lead.emailSubject || lead.emailBody) {
-    steps.push({ label: "Email generated", detail: lead.emailSubject, state: "done" });
-  }
-  if (lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED") {
-    steps.push({ label: "Email sent", at: lead.emailSentAt, state: "done" });
-  }
-  if (lead.emailStatus === "REPLIED") {
-    steps.push({ label: "Lead replied", state: "done" });
-  }
-  if (lead.emailStatus === "FAILED") {
+  // Stage 3: Email Discovery
+  if (discoveryDone) {
     steps.push({
-      label: "Email delivery failed",
-      detail: leadErrorText(lead),
-      at: lead.emailFailedAt,
-      state: "failed",
+      label: "Email Discovery",
+      detail: lead.email ?? "Completed",
+      at: lead.emailDiscoveryCompletedAt,
+      state: "done",
     });
+  } else if (qualDone && lead.emailDiscoveryStatus === "FAILED") {
+    steps.push({ label: "Email Discovery", detail: lead.emailDiscoveryError ?? lead.lastError ?? "Failed", state: "failed" });
+  } else if (qualDone && lead.emailDiscoveryStatus === "IN_PROGRESS") {
+    steps.push({ label: "Email Discovery", detail: "In progress", state: "pending" });
+  } else {
+    steps.push({ label: "Email Discovery", detail: "Pending", state: "pending" });
+  }
+
+  // Stage 4: AI Email Generation
+  if (genDone) {
+    steps.push({
+      label: "AI Email Generation",
+      detail: lead.emailSubject ?? "Completed",
+      at: lead.emailGeneratedAt,
+      state: "done",
+    });
+  } else if (discoveryDone && lead.emailGenerationStatus === "FAILED") {
+    steps.push({ label: "AI Email Generation", detail: lead.emailGenerationError ?? lead.lastError ?? "Failed", state: "failed" });
+  } else if (discoveryDone && lead.emailGenerationStatus === "IN_PROGRESS") {
+    steps.push({ label: "AI Email Generation", detail: "In progress", state: "pending" });
+  } else {
+    steps.push({ label: "AI Email Generation", detail: "Pending", state: "pending" });
+  }
+
+  // Stage 5: Delivery
+  if (genDone && (lead.emailStatus === "SENT" || lead.emailStatus === "REPLIED")) {
+    steps.push({ label: "Delivery", detail: lead.emailStatus === "REPLIED" ? "Replied" : "Completed", at: lead.emailSentAt, state: "done" });
+  } else if (genDone && lead.emailStatus === "FAILED") {
+    steps.push({ label: "Delivery", detail: leadErrorText(lead), at: lead.emailFailedAt, state: "failed" });
+  } else if (genDone && (lead.emailStatus === "SENDING" || lead.emailStatus === "QUEUED")) {
+    steps.push({ label: "Delivery", detail: "In progress", state: "pending" });
+  } else {
+    steps.push({ label: "Delivery", detail: genDone && lead.emailStatus === "READY" ? "Pending (ready to send)" : "Pending", state: "pending" });
   }
 
   return steps;

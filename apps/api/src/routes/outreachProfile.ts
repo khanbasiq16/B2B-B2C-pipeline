@@ -114,6 +114,101 @@ outreachProfileRouter.post("/generate-bio", async (req, res) => {
   }
 });
 
+interface GeneratedOffer {
+  whatWeDo: string;
+  servicesOffered: string;
+  valueProposition: string;
+}
+
+function validateGeneratedOffer(value: unknown): GeneratedOffer | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const whatWeDo = clean(typeof raw.whatWeDo === "string" ? raw.whatWeDo : undefined);
+  const servicesOffered = clean(typeof raw.servicesOffered === "string" ? raw.servicesOffered : undefined);
+  const valueProposition = clean(typeof raw.valueProposition === "string" ? raw.valueProposition : undefined);
+  if (!whatWeDo || !servicesOffered || !valueProposition) return null;
+  return {
+    whatWeDo: whatWeDo.slice(0, 2000),
+    servicesOffered: servicesOffered.slice(0, 2000),
+    valueProposition: valueProposition.slice(0, 2000),
+  };
+}
+
+outreachProfileRouter.post("/generate-offer", async (req, res) => {
+  const input = (req.body ?? {}) as Record<string, unknown>;
+  const field = (key: string, label: string) => {
+    const value = clean(typeof input[key] === "string" ? (input[key] as string) : undefined);
+    return value ? `${label}: ${value}` : null;
+  };
+  const industries = Array.isArray(input.targetIndustries)
+    ? input.targetIndustries.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+    : typeof input.targetIndustries === "string"
+      ? input.targetIndustries.split(",").map((v) => v.trim()).filter(Boolean)
+      : [];
+
+  const anchorPresent = Boolean(
+    clean(typeof input.jobTitle === "string" ? input.jobTitle : undefined) ||
+      clean(typeof input.companyName === "string" ? input.companyName : undefined) ||
+      clean(typeof input.companyWebsiteUrl === "string" ? input.companyWebsiteUrl : undefined) ||
+      clean(typeof input.whatWeDo === "string" ? input.whatWeDo : undefined) ||
+      clean(typeof input.servicesOffered === "string" ? input.servicesOffered : undefined) ||
+      clean(typeof input.valueProposition === "string" ? input.valueProposition : undefined)
+  );
+  if (!anchorPresent) {
+    return res.status(400).json({ error: "enter your job title, company name, or website first" });
+  }
+
+  const details = [
+    field("fullName", "Sender name"),
+    field("jobTitle", "Job title / role"),
+    field("companyName", "Company name"),
+    field("companyWebsiteUrl", "Company website"),
+    field("idealCustomer", "Ideal customer"),
+    industries.length ? `Target industries: ${industries.join(", ")}` : null,
+    field("preferredTone", "Preferred tone"),
+    field("whatWeDo", "Existing 'what we do' notes"),
+    field("servicesOffered", "Existing services notes"),
+    field("valueProposition", "Existing value proposition notes"),
+  ]
+    .filter((line): line is string => Boolean(line))
+    .join("\n");
+
+  try {
+    const { value } = await aiService.generateJson(
+      {
+        system:
+          "You draft concise, honest business-offer details for a B2B outreach profile based ONLY on the facts given.\n" +
+          "Hard rules:\n" +
+          "- Never invent years of experience, client counts, revenue metrics, awards, case studies, or guarantees.\n" +
+          "- Keep each field plain text (no markdown, no bullet symbols, no surrounding quotes).\n" +
+          "- whatWeDo: 1-2 short sentences describing what the sender/company does.\n" +
+          "- servicesOffered: concise comma-separated list of realistic services/products directly tied to the provided role/notes.\n" +
+          "- valueProposition: 1-2 short sentences on why a prospect should care, using only honest, defensible claims.\n" +
+          "- Output valid JSON only matching exactly: {\"whatWeDo\": string, \"servicesOffered\": string, \"valueProposition\": string}.",
+        messages: [
+          {
+            role: "user",
+            content: `${details}\n\nGenerate the JSON offer details now.`,
+          },
+        ],
+        temperature: 0.5,
+        maxTokens: 450,
+      },
+      { feature: "GENERAL_AI", validate: validateGeneratedOffer }
+    );
+
+    if (!value) {
+      return res.status(502).json({ error: "AI returned an unusable response" });
+    }
+    res.json(value);
+  } catch (err) {
+    if (err instanceof AIProviderError) {
+      return res.status(422).json({ error: AI_ERROR_MESSAGES[err.code] ?? err.providerMessage });
+    }
+    res.status(500).json({ error: (err as Error).message });
+  }
+});
+
 // ---- AI outreach profiles (one per product/service) ----
 const pitchProfileSchema = z.object({
   label: z.string().trim().min(1).max(120),

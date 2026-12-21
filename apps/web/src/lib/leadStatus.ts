@@ -19,12 +19,19 @@ export function leadDisplayStatus(lead: Lead): DisplayStatus {
   if (lead.emailStatus === "READY") return { label: "Ready to Send", tone: "info" };
   if (lead.emailStatus === "UNSUBSCRIBED") return { label: "Unsubscribed", tone: "warning" };
   if (lead.blocked) return { label: "Blocked", tone: "warning" };
+  if (lead.scrapeStatus === "FAILED") return { label: "Scrape Failed", tone: "danger" };
   if (lead.qualificationStatus === "FAILED") return { label: "Failed", tone: "danger" };
   if (lead.qualificationStatus === "DISQUALIFIED") {
     return lead.email ? { label: "Skipped", tone: "neutral" } : { label: "No Email", tone: "warning" };
   }
+  if (lead.emailDiscoveryStatus === "FAILED") return { label: "No Email", tone: "danger" };
+  if (lead.emailDiscoveryStatus === "IN_PROGRESS") return { label: "Finding Email", tone: "info" };
+  if (lead.emailGenerationStatus === "FAILED") return { label: "Failed", tone: "danger" };
+  if (lead.emailGenerationStatus === "IN_PROGRESS") return { label: "Generating", tone: "info" };
   if (lead.qualificationStatus === "QUALIFIED") {
-    return lead.email ? { label: "Email Found", tone: "accent" } : { label: "Qualified", tone: "accent" };
+    return lead.emailDiscoveryStatus === "COMPLETED" && lead.email
+      ? { label: "Email Found", tone: "accent" }
+      : { label: "Qualified", tone: "accent" };
   }
   if (lead.qualificationStatus === "ANALYZING") return { label: "Analyzing", tone: "info" };
   return { label: "Scraped", tone: "neutral" };

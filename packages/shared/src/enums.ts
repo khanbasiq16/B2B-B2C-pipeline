@@ -7,6 +7,21 @@ export enum ScrapeStatus {
   FAILED = "FAILED",
 }
 
+export enum PipelineStage {
+  SCRAPING = "SCRAPING",
+  QUALIFICATION = "QUALIFICATION",
+  EMAIL_DISCOVERY = "EMAIL_DISCOVERY",
+  EMAIL_GENERATION = "EMAIL_GENERATION",
+  EMAIL_DELIVERY = "EMAIL_DELIVERY",
+}
+
+export enum PipelineStageStatus {
+  PENDING = "PENDING",
+  IN_PROGRESS = "IN_PROGRESS",
+  COMPLETED = "COMPLETED",
+  FAILED = "FAILED",
+}
+
 export enum QualificationStatus {
   PENDING = "PENDING",
   ANALYZING = "ANALYZING",

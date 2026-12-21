@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, Plus, Save, Star, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Plus, Save, Sparkles, Star, Trash2 } from "lucide-react";
 import { DashboardShell } from "@/components/layout/DashboardShell";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Badge } from "@/components/ui/Badge";
@@ -96,6 +96,7 @@ function Content() {
   const [selected, setSelected] = useState<string | "new" | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [saving, setSaving] = useState(false);
+  const [generatingOffer, setGeneratingOffer] = useState(false);
   const [deleting, setDeleting] = useState<OutreachProfile | null>(null);
 
   const load = useCallback(async () => {
@@ -123,6 +124,42 @@ function Content() {
 
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const current = profiles?.find((p) => p.id === selected);
+
+  async function generateOffer() {
+    if (!draft.jobTitle.trim() && !draft.companyName.trim() && !draft.companyWebsiteUrl.trim() && !draft.whatWeDo.trim() && !draft.servicesOffered.trim() && !draft.valueProposition.trim()) {
+      toast("Enter your job title, company name, or website first", "error");
+      return;
+    }
+    setGeneratingOffer(true);
+    try {
+      const r = await apiFetch<{ whatWeDo: string; servicesOffered: string; valueProposition: string }>("/api/outreach-profile/generate-offer", {
+        method: "POST",
+        body: JSON.stringify({
+          fullName: draft.fullName,
+          jobTitle: draft.jobTitle,
+          companyName: draft.companyName,
+          companyWebsiteUrl: draft.companyWebsiteUrl,
+          idealCustomer: draft.idealCustomer,
+          targetIndustries: draft.targetIndustries,
+          preferredTone: draft.preferredTone,
+          whatWeDo: draft.whatWeDo,
+          servicesOffered: draft.servicesOffered,
+          valueProposition: draft.valueProposition,
+        }),
+      });
+      setDraft((d) => ({
+        ...d,
+        whatWeDo: r.whatWeDo,
+        servicesOffered: r.servicesOffered,
+        valueProposition: r.valueProposition,
+      }));
+      toast("Offer details generated — review before saving");
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : "Failed to generate offer details", "error");
+    } finally {
+      setGeneratingOffer(false);
+    }
+  }
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -258,6 +295,10 @@ function Content() {
             <Card>
               <CardHeader>
                 <CardTitle>What you offer</CardTitle>
+                <Button type="button" variant="ghost" size="sm" className="ml-auto" onClick={generateOffer} disabled={generatingOffer}>
+                  {generatingOffer ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                  {generatingOffer ? "Generating…" : "Generate with AI"}
+                </Button>
               </CardHeader>
               <CardBody className="grid gap-4">
                 <Field label="What your company does *" htmlFor="p-what">

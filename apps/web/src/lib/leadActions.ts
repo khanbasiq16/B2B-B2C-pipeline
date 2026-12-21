@@ -14,15 +14,33 @@ export interface LeadActionSpec {
  * action the API will 400 on. Keep these in lockstep with that file.
  */
 export function leadActionSpecs(lead: Lead): LeadActionSpec[] {
-  const canSend = lead.emailStatus === "READY" || lead.emailStatus === "FAILED";
-  const canRetry = lead.qualificationStatus === "FAILED" || lead.emailStatus === "FAILED";
+  const canGenerate =
+    lead.qualificationStatus === "QUALIFIED" &&
+    lead.emailDiscoveryStatus === "COMPLETED" &&
+    Boolean(lead.email);
+  const canSend =
+    canGenerate &&
+    lead.emailGenerationStatus === "COMPLETED" &&
+    (lead.emailStatus === "READY" || lead.emailStatus === "FAILED");
+  const canRetry =
+    lead.qualificationStatus === "FAILED" ||
+    lead.emailDiscoveryStatus === "FAILED" ||
+    lead.emailGenerationStatus === "FAILED" ||
+    lead.emailStatus === "FAILED";
 
   return [
     { id: "analyze", label: "Analyze Lead" },
     {
       id: "generate-email",
       label: "Generate Email",
-      disabledReason: lead.email ? undefined : "This lead has no email address",
+      disabledReason:
+        lead.qualificationStatus !== "QUALIFIED"
+          ? "Qualification must complete first"
+          : lead.emailDiscoveryStatus !== "COMPLETED"
+            ? "Email Discovery must complete first"
+            : lead.email
+              ? undefined
+              : "This lead has no email address",
     },
     {
       id: "send-email",
@@ -31,7 +49,7 @@ export function leadActionSpecs(lead: Lead): LeadActionSpec[] {
     },
     {
       id: "retry",
-      label: "Retry Email",
+      label: "Retry Stage",
       disabledReason: canRetry ? undefined : "Nothing has failed for this lead",
     },
     { id: "block", label: "Block Lead" },

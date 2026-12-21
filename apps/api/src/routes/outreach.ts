@@ -137,8 +137,24 @@ outreachRouter.post("/regenerate", aiLimiter, async (req, res) => {
     }
     const [lead] = await db.select().from(leads).where(and(eq(leads.id, parsed.data.leadId), eq(leads.campaignId, c.id)));
     if (!lead) return res.status(404).json({ error: "lead not found" });
+    if (lead.qualificationStatus !== "QUALIFIED") {
+      return res.status(409).json({ error: `Stage 2 (Qualification) must complete successfully first (current: ${lead.qualificationStatus})` });
+    }
+    if (lead.emailDiscoveryStatus !== "COMPLETED") {
+      return res.status(409).json({ error: `Stage 3 (Email Discovery) must complete successfully first (current: ${lead.emailDiscoveryStatus})` });
+    }
     if (!["READY", "FAILED", "NOT_READY"].includes(lead.emailStatus)) return res.status(409).json({ error: `email is ${lead.emailStatus}; it can't be regenerated` });
-    await db.update(leads).set({ emailStatus: "NOT_READY", emailReview: null, updatedAt: new Date() }).where(eq(leads.id, lead.id));
+    await db
+      .update(leads)
+      .set({
+        emailGenerationStatus: "PENDING",
+        emailGenerationError: null,
+        emailStatus: "NOT_READY",
+        emailReview: null,
+        pipelineCurrentStage: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(leads.id, lead.id));
     await generateEmailQueue.add("generate", { campaignId: c.id, campaignRunId: lead.campaignRunId, leadId: lead.id }, { jobId: `generate-${lead.id}-regen-${Date.now()}` });
     res.status(202).json({ queued: true });
   } catch (err) {

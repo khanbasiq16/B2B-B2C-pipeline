@@ -133,8 +133,13 @@ export async function addLeadsToCampaign(input: {
         leadSources: [
           { scraperConfigId: null, scraperName: "Lead Database", provider: "lead_database", actorId: r.id, runId: null, discoveredAt: r.firstDiscoveredAt.toISOString() },
         ],
-        // Already crawled/enriched in the Lead Database; the campaign starts at qualification.
+        // Already scraped/imported from Lead Database; Email Discovery runs
+        // strictly in Stage 3 after Qualification (Stage 2) completes.
         scrapeStatus: "SCRAPED",
+        qualificationStatus: "PENDING",
+        emailDiscoveryStatus: "PENDING",
+        emailGenerationStatus: "PENDING",
+        emailStatus: "NOT_READY",
       })
       // Either unique index (campaign+business lead, campaign+domain) means it's already there.
       .onConflictDoNothing()

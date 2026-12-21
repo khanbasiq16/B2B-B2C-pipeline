@@ -108,7 +108,16 @@ export async function reviewEmails(campaignId: string, leadIds: string[], action
   const rows = await db
     .update(leads)
     .set({ emailReview: action === "approve" ? "APPROVED" : "REJECTED", emailReviewedAt: new Date(), emailReviewedBy: actor, lastError: action === "reject" ? reason ?? "rejected in review" : null, updatedAt: new Date() })
-    .where(and(eq(leads.campaignId, campaignId), inArray(leads.id, leadIds), eq(leads.emailStatus, "READY")))
+    .where(
+      and(
+        eq(leads.campaignId, campaignId),
+        inArray(leads.id, leadIds),
+        eq(leads.emailStatus, "READY"),
+        eq(leads.qualificationStatus, "QUALIFIED"),
+        eq(leads.emailDiscoveryStatus, "COMPLETED"),
+        eq(leads.emailGenerationStatus, "COMPLETED")
+      )
+    )
     .returning({ id: leads.id, campaignRunId: leads.campaignRunId });
   let queued = 0;
   const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, campaignId));

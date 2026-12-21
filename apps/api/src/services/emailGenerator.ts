@@ -290,20 +290,53 @@ function stripLeadingGreeting(body: string): string {
 }
 
 /**
- * Strips a bare trailing sign-off line ("Best,", "Regards," ...) the model
- * wrote anyway despite instructions, so the real signature never duplicates
- * it. Only removes the closing phrase itself — if the model went further and
- * wrote a full fake signature block underneath, that's caught by
- * DUPLICATE_SIGNATURE / PLACEHOLDER_FOUND in validateGeneratedOutreach()
- * instead of guessed at here.
+ * Checks whether a line trailing a sign-off belongs to the sender's own
+ * signature (name, company, title, email, phone) so we can safely remove a
+ * duplicate model-authored sign-off without guessing at unknown text.
  */
-function stripTrailingSignoff(body: string): string {
+function isSenderSignatureLine(line: string, profile?: OutreachProfile): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (!profile) return false;
+  const lower = trimmed.toLowerCase();
+  const candidates = [
+    profile.fullName,
+    firstNameOf(profile.fullName),
+    profile.companyName,
+    profile.jobTitle,
+    profile.senderEmail,
+    profile.phone,
+  ]
+    .map((v) => v?.trim().toLowerCase())
+    .filter((v): v is string => Boolean(v && v.length >= 2));
+
+  return candidates.some((c) => lower === c || lower === `email: ${c}` || lower === `phone: ${c}`);
+}
+
+/**
+ * Strips a trailing sign-off line ("Best,", "Regards," ...) — and any
+ * sender-identity signature lines directly underneath it — that the model
+ * wrote anyway despite instructions, so the real signature never duplicates
+ * it. Unknown/placeholder text after a sign-off is left intact so
+ * DUPLICATE_SIGNATURE / PLACEHOLDER_FOUND still catch it.
+ */
+function stripTrailingSignoff(body: string, profile?: OutreachProfile): string {
   const lines = body.trimEnd().split("\n");
   while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
-  if (lines.length && SIGNOFF_PATTERNS.some((p) => new RegExp(p.source, "i").test(lines[lines.length - 1].trim()))) {
-    lines.pop();
+
+  const searchStart = Math.max(0, lines.length - 6);
+  for (let i = lines.length - 1; i >= searchStart; i--) {
+    const line = lines[i].trim();
+    if (!SIGNOFF_PATTERNS.some((p) => new RegExp(p.source, "i").test(line))) continue;
+    const tail = lines.slice(i + 1);
+    if (tail.every((t) => isSenderSignatureLine(t, profile))) {
+      lines.splice(i);
+      while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+      return lines.join("\n");
+    }
+    break;
   }
-  while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+
   return lines.join("\n");
 }
 
@@ -346,7 +379,11 @@ function validateGeneratedOutreach(draft: DraftEmail, input: EmailGenerationInpu
     errors.push("PLACEHOLDER_FOUND");
   }
 
-  if (SIGNOFF_PATTERNS.some((p) => p.test(body))) {
+  // Trailing sign-offs that stripTrailingSignoff() can cleanly remove (bare
+  // "Best,", "Regards,", or followed only by verified sender lines) should
+  // not reject an otherwise valid draft; anything unstrippable still fails.
+  const bodyWithoutTrailingSignoff = stripTrailingSignoff(body, input.profile);
+  if (SIGNOFF_PATTERNS.some((p) => p.test(bodyWithoutTrailingSignoff))) {
     errors.push("DUPLICATE_SIGNATURE");
   }
 
@@ -585,7 +622,7 @@ function finalizeEmail(
   // validateGeneratedOutreach() is what actually blocks a bad draft from
   // reaching here at all.
   const greeting = resolveGreeting(input);
-  const cleanedBody = stripTrailingSignoff(stripLeadingGreeting(draft.body)).trim();
+  const cleanedBody = stripTrailingSignoff(stripLeadingGreeting(draft.body), input.profile).trim();
   const composedBody = `${greeting}\n\n${cleanedBody}`.trim();
 
   const plainTextBody = appendSignatureText(composedBody, input.profile);

@@ -9,12 +9,14 @@ import { sendEmailQueue } from "../queues/queues";
 import { env } from "../lib/env";
 import { sendLeadEmail } from "../email/send";
 import { maybeAdvanceCampaign } from "../queues/orchestrator";
+import { canRunEmailDelivery, withLeadLock } from "../queues/leadPipeline";
 import { deferIfPaused } from "./pauseGuard";
 import { recordLeadEvent } from "../services/leadEvents";
 import { syncCampaignRunStats } from "../services/campaignRuns";
 
 const log = logger.child({ module: "worker:send" });
 const SMTP_THROTTLE_KEY = "email-provider-throttle-until";
+const LOCK_BUSY_RETRY_MS = 10_000;
 
 function todayKey(): string {
   return `email-daily-count:${new Date().toISOString().slice(0, 10)}`;
@@ -62,100 +64,117 @@ export function createSendWorker() {
       };
       if (await deferIfPaused(sendEmailQueue, "send", job.data, job.id!)) return;
 
-      // A stopped (FAILED) or deleted campaign must never keep sending from
-      // jobs that were already queued.
-      const [owner] = await db.select({ status: campaigns.status, requireApproval: campaigns.requireApproval }).from(campaigns).where(eq(campaigns.id, campaignId));
+      const [owner] = await db
+        .select({ status: campaigns.status, requireApproval: campaigns.requireApproval })
+        .from(campaigns)
+        .where(eq(campaigns.id, campaignId));
       if (!owner || owner.status === "FAILED") {
         log.info({ campaignId, leadId, status: owner?.status ?? "deleted" }, "send skipped: campaign stopped");
         return;
       }
 
-      const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
-      if (!lead) return;
-      const runId = campaignRunId ?? lead.campaignRunId;
+      const lockResult = await withLeadLock(leadId, "EMAIL_DELIVERY", async () => {
+        const [lead] = await db.select().from(leads).where(eq(leads.id, leadId));
+        if (!lead) return;
+        const runId = campaignRunId ?? lead.campaignRunId;
 
-      if (lead.emailStatus === "SENT") {
-        await maybeAdvanceCampaign(campaignId);
-        return; // idempotency guard
-      }
-      if (!["READY", "QUEUED", "SENDING"].includes(lead.emailStatus)) {
-        await maybeAdvanceCampaign(campaignId);
-        return;
-      }
-      // Review gate: with approval required, only APPROVED emails are ever sent.
-      if (owner.requireApproval && lead.emailReview !== "APPROVED" && lead.emailStatus !== "SENDING") {
-        await db.update(leads).set({ emailStatus: "READY", updatedAt: new Date() }).where(eq(leads.id, leadId));
-        log.info({ leadId }, "send skipped: email not approved");
-        await maybeAdvanceCampaign(campaignId);
-        return;
-      }
+        if (lead.emailStatus === "SENT") {
+          await maybeAdvanceCampaign(campaignId);
+          return; // idempotency guard
+        }
 
-      // Crash-recovery guard: if a SENT event already exists for
-      // this lead (e.g. the process died between provider.send() succeeding
-      // and the DB write), reconcile instead of sending a second time.
-      const existingSentEvent = await db
-        .select()
-        .from(emailEvents)
-        .where(and(eq(emailEvents.leadId, leadId)))
-        .then((rows) => rows.find((r) => r.type === "SENT"));
-      if (existingSentEvent) {
+        const gate = canRunEmailDelivery(lead, owner);
+        if (!gate.ok) {
+          log.info({ leadId, reason: gate.reason }, "email delivery blocked by sequential pipeline guard");
+          if (owner.requireApproval && lead.emailReview !== "APPROVED" && lead.emailStatus === "QUEUED") {
+            await db.update(leads).set({ emailStatus: "READY", pipelineCurrentStage: null, updatedAt: new Date() }).where(eq(leads.id, leadId));
+          }
+          await maybeAdvanceCampaign(campaignId);
+          return;
+        }
+
+        // Crash-recovery guard: reconcile if a SENT event already exists.
+        const existingSentEvent = await db
+          .select()
+          .from(emailEvents)
+          .where(and(eq(emailEvents.leadId, leadId)))
+          .then((rows) => rows.find((r) => r.type === "SENT"));
+        if (existingSentEvent) {
+          await db
+            .update(leads)
+            .set({ emailStatus: "SENT", pipelineCurrentStage: null, isTestSend: false, updatedAt: new Date() })
+            .where(eq(leads.id, leadId));
+          await syncCampaignRunStats(runId);
+          await maybeAdvanceCampaign(campaignId);
+          return;
+        }
+
+        if (!(await underDailyCap())) {
+          log.info({ leadId }, "daily send cap reached, deferring to next UTC day");
+          await sendEmailQueue.add(
+            "send",
+            job.data,
+            { jobId: `send-${leadId}-${runId ?? "legacy"}-${Date.now()}`, delay: msUntilNextUtcMidnight() }
+          );
+          return;
+        }
+
+        const providerDelay = await getProviderThrottleDelay();
+        if (providerDelay > 0) {
+          log.info({ leadId, delayMs: providerDelay }, "SMTP provider is throttled, deferring send");
+          await sendEmailQueue.add(
+            "send",
+            job.data,
+            { jobId: `send-${leadId}-${runId ?? "legacy"}-smtp-throttle-${Date.now()}`, delay: providerDelay }
+          );
+          return;
+        }
+
         await db
           .update(leads)
-          .set({ emailStatus: "SENT", isTestSend: false, updatedAt: new Date() })
+          .set({ emailStatus: "SENDING", pipelineCurrentStage: "EMAIL_DELIVERY", updatedAt: new Date() })
           .where(eq(leads.id, leadId));
-        await syncCampaignRunStats(runId);
+
+        try {
+          const outcome = await sendLeadEmail(leadId);
+          if (outcome.status === "sent") {
+            await incrementDailyCount();
+            await syncCampaignRunStats(runId);
+          }
+          if (outcome.status === "deferred") {
+            await throttleProvider(outcome.retryAfterMs);
+            await syncCampaignRunStats(runId);
+            await sendEmailQueue.add(
+              "send",
+              job.data,
+              { jobId: `send-${leadId}-${runId ?? "legacy"}-smtp-deferred-${Date.now()}`, delay: outcome.retryAfterMs }
+            );
+            return;
+          }
+          if (outcome.status === "suppressed") {
+            log.info({ leadId, reason: outcome.reason }, "send suppressed");
+            await db
+              .update(leads)
+              .set({ emailStatus: "UNSUBSCRIBED", lastError: outcome.reason, updatedAt: new Date() })
+              .where(eq(leads.id, leadId));
+            await syncCampaignRunStats(runId);
+          }
+        } finally {
+          await db
+            .update(leads)
+            .set({ pipelineCurrentStage: null, updatedAt: new Date() })
+            .where(eq(leads.id, leadId));
+        }
+
         await maybeAdvanceCampaign(campaignId);
-        return;
-      }
+      });
 
-      if (!(await underDailyCap())) {
-        log.info({ leadId }, "daily send cap reached, deferring to next UTC day");
-        await sendEmailQueue.add(
-          "send",
-          job.data,
-          { jobId: `send-${leadId}-${runId ?? "legacy"}-${Date.now()}`, delay: msUntilNextUtcMidnight() }
-        );
-        return;
+      if (!lockResult.acquired) {
+        await sendEmailQueue.add("send", job.data, {
+          jobId: `${job.id}-lock-${Date.now()}`,
+          delay: LOCK_BUSY_RETRY_MS,
+        });
       }
-
-      const providerDelay = await getProviderThrottleDelay();
-      if (providerDelay > 0) {
-        log.info({ leadId, delayMs: providerDelay }, "SMTP provider is throttled, deferring send");
-        await sendEmailQueue.add(
-          "send",
-          job.data,
-          { jobId: `send-${leadId}-${runId ?? "legacy"}-smtp-throttle-${Date.now()}`, delay: providerDelay }
-        );
-        return;
-      }
-
-      await db.update(leads).set({ emailStatus: "SENDING", updatedAt: new Date() }).where(eq(leads.id, leadId));
-
-      const outcome = await sendLeadEmail(leadId);
-      if (outcome.status === "sent") {
-        await incrementDailyCount();
-        await syncCampaignRunStats(runId);
-      }
-      if (outcome.status === "deferred") {
-        await throttleProvider(outcome.retryAfterMs);
-        await syncCampaignRunStats(runId);
-        await sendEmailQueue.add(
-          "send",
-          job.data,
-          { jobId: `send-${leadId}-${runId ?? "legacy"}-smtp-deferred-${Date.now()}`, delay: outcome.retryAfterMs }
-        );
-        return;
-      }
-      if (outcome.status === "suppressed") {
-        log.info({ leadId, reason: outcome.reason }, "send suppressed");
-        await db
-          .update(leads)
-          .set({ emailStatus: "UNSUBSCRIBED", lastError: outcome.reason, updatedAt: new Date() })
-          .where(eq(leads.id, leadId));
-        await syncCampaignRunStats(runId);
-      }
-
-      await maybeAdvanceCampaign(campaignId);
     },
     {
       connection: createRedisConnection(),
@@ -177,6 +196,7 @@ async function onFinalFailure(job: Job | undefined) {
     .update(leads)
     .set({
       emailStatus: "FAILED",
+      pipelineCurrentStage: null,
       lastError: job.failedReason ?? "unknown error",
       emailError: job.failedReason ?? "unknown error",
       emailErrorCode: null,
@@ -191,6 +211,7 @@ async function onFinalFailure(job: Job | undefined) {
     leadId,
     status: "Email Failed",
     message: job.failedReason ?? "Email send failed after retries",
+    payload: { stage: "EMAIL_DELIVERY" },
   });
   await syncCampaignRunStats(campaignRunId);
   await maybeAdvanceCampaign(campaignId);

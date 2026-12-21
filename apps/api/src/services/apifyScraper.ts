@@ -325,6 +325,10 @@ export async function ingestNextBatch(campaignId: string, campaignRunId?: string
         sourceActorId: scraper.actorId,
         sourceRunId: campaign.apifyRunId,
         scrapeStatus: "SCRAPED",
+        qualificationStatus: "PENDING",
+        emailDiscoveryStatus: "PENDING",
+        emailGenerationStatus: "PENDING",
+        emailStatus: "NOT_READY",
       })
       .onConflictDoNothing({ target: [leads.campaignId, leads.domain] })
       .returning();
@@ -363,14 +367,6 @@ export async function ingestNextBatch(campaignId: string, campaignRunId?: string
         actorId: scraper.actorId,
         runId: campaign.apifyRunId,
       },
-    });
-    await recordLeadEvent({
-      campaignId,
-      campaignRunId: runId,
-      leadId: insertedLead.id,
-      status: insertedLead.email ? "Email Found" : "Email Missing",
-      message: insertedLead.email ? `Email found: ${insertedLead.email}` : `Email missing: ${insertedLead.companyName}`,
-      payload: { email: insertedLead.email },
     });
     await recordLeadEvent({
       campaignId,
